@@ -6,6 +6,7 @@ export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
 // Keep these limits aligned with db.MaxTaskRemarkRunes and db.MaxTaskWorkerCount.
 export const MAX_TASK_REMARK_RUNES = 2000;
+export const MAX_FINDING_REMARK_RUNES = 2000;
 export const MAX_TASK_WORKER_COUNT = 50;
 
 // Parse the optional worker-count input without silently changing invalid values.
@@ -548,6 +549,7 @@ export interface Finding {
   status: FindingStatus;
   summary: string;
   evidence: string;
+  remark?: string; // 人工备注
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
   report_conversation_id?: number;
   intent_id?: string;
@@ -1492,6 +1494,11 @@ export interface InterceptPending {
   created_at: string;
 }
 
+export interface InterceptPendingSummary {
+  count: number;
+  agent_names: string[];
+}
+
 // JudgeConfig: 模型兜底审批(仅当没有任何拦截规则命中时由模型判断)的全局配置。
 export interface JudgeConfig {
   enabled: boolean;
@@ -1536,6 +1543,14 @@ export interface InterceptApprovalRow extends InterceptPending {
   conv_title: string; // "" if no linked conversation
   conv_agent_key: string; // "" if no linked conversation
   rule_name: string; // "" if rule was deleted
+}
+
+export interface InterceptApprovalPage {
+  items: InterceptApprovalRow[];
+  total: number;
+  total_approximate?: boolean;
+  total_capped?: boolean;
+  has_more?: boolean;
 }
 
 // ── 资产同步 (ScopeSentry 数据源) ──────────────────────────────────────────────
@@ -1884,16 +1899,6 @@ export interface FindingCaseEvent {
 export interface FindingCaseDetail {
   case: FindingCase;
   events: FindingCaseEvent[];
-}
-export interface FindingCaseSuggestion {
-  id: string;
-  task_id: string;
-  left_id: string;
-  right_id: string;
-  finding_ids: string[];
-  title: string;
-  reason: string;
-  state: string;
 }
 export interface FindingCaseReviewRun {
   conversation_id: number;

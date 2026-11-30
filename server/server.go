@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -825,6 +826,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/update/rollback", s.updateRollback)
 	mux.HandleFunc("GET /api/update/stream", s.updateStream)
 
+	// 一键备份 / 恢复（迁移数据）。恢复会替换全部数据并重启，同样只对已登录管理员开放。
+	mux.HandleFunc("GET /api/system/backup/status", s.backupStatus)
+	mux.HandleFunc("GET /api/system/backup/export", s.backupExport)
+	mux.HandleFunc("POST /api/system/backup/restore", s.backupRestore)
+
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	s.registerProposalRoutes(mux)
@@ -936,6 +942,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/exploration/frontier", s.frontier)
 	mux.HandleFunc("GET /api/exploration/findings", s.findings)
+	mux.HandleFunc("DELETE /api/exploration/findings", s.deleteFindings)
 	mux.HandleFunc("GET /api/exploration/findings/groups", s.findingGroups)
 	mux.HandleFunc("GET /api/exploration/finding-cases", s.listFindingCases)
 	mux.HandleFunc("POST /api/exploration/finding-cases", s.mergeFindingCase)
@@ -1149,6 +1156,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/asset-intercept/rules/{id}/toggle", s.assetInterceptToggleRule)
 
 	mux.HandleFunc("GET /api/intercept/pending", s.interceptListPending)
+	mux.HandleFunc("GET /api/intercept/pending/summary", s.interceptPendingSummary)
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
@@ -2615,10 +2623,10 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"nodes": taskNodeDTOs(nodes), "edges": edgeDTOs(edges)})
 }
 
-// patchFinding partially updates a finding: any subset of {status, severity}.
-// The id is the standalone findings-table id (DTO finding_id). Severity edits are
-// mirrored onto the originating exploration node so the per-task view stays in
-// sync. Returns the updated finding DTO.
+// patchFinding partially updates a finding: any subset of {status, severity, name, vulnclass,
+// summary, evidence, report, remark}. The id is the standalone findings-table id (DTO finding_id).
+// Core text fields are mirrored onto the originating exploration node so the per-task view stays
+// in sync. Returns the updated finding DTO.
 func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	if id <= 0 {
@@ -2630,20 +2638,38 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		Severity  *string `json:"severity"`
 		Name      *string `json:"name"`
 		VulnClass *string `json:"vulnclass"`
+		Summary   *string `json:"summary"`
+		Evidence  *string `json:"evidence"`
+		Report    *string `json:"report"`
+		Remark    *string `json:"remark"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
-		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass")
+	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil &&
+		body.Summary == nil && body.Evidence == nil && body.Report == nil && body.Remark == nil {
+		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/summary/evidence/report/remark")
 		return
 	}
-	if body.Status != nil {
-		if !db.ValidFindingStatus(*body.Status) {
-			writeErr(w, 400, "bad status: "+*body.Status)
+	// Validate all fields before mutating so invalid input never leaves partial writes.
+	if body.Status != nil && !db.ValidFindingStatus(*body.Status) {
+		writeErr(w, 400, "bad status: "+*body.Status)
+		return
+	}
+	if body.Severity != nil && !db.ValidSeverity(*body.Severity) {
+		writeErr(w, 400, "bad severity: "+*body.Severity)
+		return
+	}
+	var remark string
+	if body.Remark != nil {
+		remark = strings.TrimSpace(*body.Remark)
+		if utf8.RuneCountInString(remark) > db.MaxFindingRemarkRunes {
+			writeErr(w, 400, fmt.Sprintf("备注最多 %d 个字符", db.MaxFindingRemarkRunes))
 			return
 		}
+	}
+	if body.Status != nil {
 		// 走带通知的版本：状态更新与「状态变更推送事件」在同一事务里落库，
 		// 避免出现状态已改而推送事件丢失的窗口。事件登记失败不影响状态更新，
 		// 所以只记日志、不向调用方报错。
@@ -2661,10 +2687,6 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Severity != nil {
-		if !db.ValidSeverity(*body.Severity) {
-			writeErr(w, 400, "bad severity: "+*body.Severity)
-			return
-		}
 		n, err := s.m.pg.SetFindingSeverity(id, *body.Severity)
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -2697,6 +2719,58 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if body.Summary != nil {
+		n, err := s.m.pg.SetFindingSummary(id, strings.TrimSpace(*body.Summary))
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if n == 0 {
+			writeErr(w, 404, "finding not found")
+			return
+		}
+	}
+	if body.Evidence != nil {
+		ev := *body.Evidence
+		if strings.TrimSpace(ev) == "" {
+			ev = ""
+		}
+		n, err := s.m.pg.SetFindingEvidence(id, ev)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if n == 0 {
+			writeErr(w, 404, "finding not found")
+			return
+		}
+	}
+	if body.Report != nil {
+		rep := *body.Report
+		if strings.TrimSpace(rep) == "" {
+			rep = ""
+		}
+		n, err := s.m.pg.SetFindingReport(id, rep)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if n == 0 {
+			writeErr(w, 404, "finding not found")
+			return
+		}
+	}
+	if body.Remark != nil {
+		n, err := s.m.pg.SetFindingRemark(id, remark)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if n == 0 {
+			writeErr(w, 404, "finding not found")
+			return
+		}
+	}
 	f, err := s.m.pg.GetFinding(id)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -2706,7 +2780,16 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "finding not found")
 		return
 	}
-	writeJSON(w, 200, findingFromDB(f, s.resolveAssetIDs(f.AssetIDs)))
+	dto := findingFromDB(f, s.resolveAssetIDs(f.AssetIDs))
+	cid, err := s.m.pg.FindingCaseID(f.ID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if cid > 0 {
+		dto.CaseID = i64s(cid)
+	}
+	writeJSON(w, 200, dto)
 }
 
 // deleteFinding removes a finding (findings row + originating exploration node).
@@ -2727,6 +2810,123 @@ func (s *Server) deleteFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": true, "id": id})
+}
+
+// deleteFindings bulk-deletes findings according to scope:
+//   - scope="all": delete all findings
+//   - scope="filtered": delete findings matching the shared FindingFilter fields
+//   - scope="selected": delete findings listed in ids (required, positive int64)
+//
+// Accepts a JSON body (preferred for large id lists) or query parameters.
+func (s *Server) deleteFindings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Scope   string            `json:"scope"`
+		IDs     []json.RawMessage `json:"ids"`
+		Filters *struct {
+			Severity   string `json:"severity"`
+			Status     string `json:"status"`
+			VulnClass  string `json:"vulnclass"`
+			TaskID     string `json:"task_id"`
+			Query      string `json:"q"`
+			From       string `json:"from"`
+			To         string `json:"to"`
+			AssetScope string `json:"asset_scope"`
+		} `json:"filters"`
+	}
+	if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, 400, "invalid body")
+			return
+		}
+	}
+
+	q := r.URL.Query()
+	scope := strings.TrimSpace(req.Scope)
+	if scope == "" {
+		scope = strings.TrimSpace(q.Get("scope"))
+	}
+
+	var (
+		ids    []int64
+		filter db.FindingFilter
+	)
+	switch scope {
+	case "selected":
+		if len(req.IDs) > 0 {
+			for _, raw := range req.IDs {
+				var (
+					id  int64
+					str string
+				)
+				if err := json.Unmarshal(raw, &id); err != nil {
+					if err2 := json.Unmarshal(raw, &str); err2 != nil {
+						writeErr(w, 400, "bad finding id")
+						return
+					}
+					parsed, err2 := strconv.ParseInt(strings.TrimSpace(str), 10, 64)
+					if err2 != nil {
+						writeErr(w, 400, "bad finding id: "+str)
+						return
+					}
+					id = parsed
+				}
+				if id <= 0 {
+					writeErr(w, 400, "bad finding id")
+					return
+				}
+				ids = append(ids, id)
+			}
+		} else {
+			for _, part := range strings.Split(q.Get("ids"), ",") {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				id, err := strconv.ParseInt(part, 10, 64)
+				if err != nil || id <= 0 {
+					writeErr(w, 400, "bad finding id: "+part)
+					return
+				}
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) == 0 {
+			writeErr(w, 400, "no findings selected")
+			return
+		}
+	case "all":
+		// Empty filter deletes every finding in the standalone findings table.
+	case "filtered":
+		if req.Filters != nil {
+			filter = db.FindingFilter{
+				Severity:   normFilter(req.Filters.Severity),
+				Status:     normFilter(req.Filters.Status),
+				VulnClass:  normFilter(req.Filters.VulnClass),
+				TaskID:     normFilter(req.Filters.TaskID),
+				Query:      req.Filters.Query,
+				From:       strings.TrimSpace(req.Filters.From),
+				To:         strings.TrimSpace(req.Filters.To),
+				AssetScope: strings.TrimSpace(req.Filters.AssetScope),
+			}
+		} else {
+			filter = findingFilterFromQuery(q)
+		}
+	default:
+		writeErr(w, 400, "bad scope: "+scope)
+		return
+	}
+
+	n, err := s.m.pg.DeleteFindings(r.Context(), filter, ids)
+	if err != nil {
+		if errors.Is(err, db.ErrTaskArchiveState) {
+			writeErr(w, 409, err.Error())
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"deleted": n})
 }
 
 func (s *Server) intents(w http.ResponseWriter, r *http.Request) {
