@@ -2,6 +2,8 @@ package db
 
 import (
 	"database/sql"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -50,14 +52,16 @@ GROUP BY c.id`)
 // Conversation is one ChatGPT-style chat thread bound to an agent key. It lives
 // independent of the pentest exploration graph — see schema.sql §I.
 type Conversation struct {
-	ID           int64      `json:"id"`
-	AgentKey     string     `json:"agent_key"`
-	Title        string     `json:"title"`
-	LLMProfileID *int64     `json:"llm_profile_id,omitempty"`
-	Pinned       bool       `json:"pinned"`
-	PinnedAt     *time.Time `json:"pinned_at,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	ID             int64      `json:"id"`
+	AgentKey       string     `json:"agent_key"`
+	Title          string     `json:"title"`
+	LLMProfileID   *int64     `json:"llm_profile_id,omitempty"`
+	Pinned         bool       `json:"pinned"`
+	PinnedAt       *time.Time `json:"pinned_at,omitempty"`
+	SandboxScope   string     `json:"sandbox_scope"`
+	SandboxOwnerID string     `json:"sandbox_owner_id"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // ConversationPatch updates only the fields whose pointers are non-nil.
@@ -66,12 +70,12 @@ type ConversationPatch struct {
 	Pinned *bool
 }
 
-const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at`
+const convCols = `id, agent_key, title, llm_profile_id, pinned_at, created_at, updated_at, sandbox_scope, sandbox_owner_id`
 
 func scanConv(row interface{ Scan(...any) error }) (Conversation, error) {
 	var c Conversation
 	var pinnedAt sql.NullTime
-	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt)
+	err := row.Scan(&c.ID, &c.AgentKey, &c.Title, &c.LLMProfileID, &pinnedAt, &c.CreatedAt, &c.UpdatedAt, &c.SandboxScope, &c.SandboxOwnerID)
 	if pinnedAt.Valid {
 		c.Pinned = true
 		c.PinnedAt = &pinnedAt.Time
@@ -157,6 +161,66 @@ ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DES
 	return out, rows.Err()
 }
 
+// ListConversationsPage returns a paginated slice of conversations and the total
+// matching count, ordered identically to ListConversations (pinned first, then
+// most recently updated).
+func (d *DB) ListConversationsPage(query, agentKey string, limit, offset int) ([]*Conversation, int, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	q := strings.TrimSpace(query)
+	agent := strings.TrimSpace(agentKey)
+	var conds []string
+	var args []any
+	if agent != "" {
+		args = append(args, agent)
+		conds = append(conds, "agent_key = $"+strconv.Itoa(len(args)))
+	}
+	if q != "" {
+		pat := "%" + strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q) + "%"
+		args = append(args, pat, q)
+		pIdx := strconv.Itoa(len(args) - 1)
+		qIdx := strconv.Itoa(len(args))
+		conds = append(conds, "(title ILIKE $"+pIdx+` ESCAPE '\' OR agent_key ILIKE $`+pIdx+` ESCAPE '\' OR id::text = $`+qIdx+")")
+	}
+	where := ""
+	if len(conds) > 0 {
+		where = " WHERE " + strings.Join(conds, " AND ")
+	}
+	var total int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM conversations`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	out := []*Conversation{}
+	if offset >= total {
+		return out, total, nil
+	}
+	pageArgs := append(append([]any(nil), args...), limit, offset)
+	limitIdx := strconv.Itoa(len(args) + 1)
+	offsetIdx := strconv.Itoa(len(args) + 2)
+	rows, err := d.Query(`SELECT `+convCols+` FROM conversations`+where+`
+ORDER BY (pinned_at IS NOT NULL) DESC, pinned_at DESC NULLS LAST, updated_at DESC, id DESC
+LIMIT $`+limitIdx+` OFFSET $`+offsetIdx, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		c, err := scanConv(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, &c)
+	}
+	return out, total, rows.Err()
+}
+
 // GetConversation returns one thread (nil, nil if absent).
 func (d *DB) GetConversation(id int64) (*Conversation, error) {
 	c, err := scanConv(d.QueryRow(`SELECT `+convCols+` FROM conversations WHERE id=$1`, id))
@@ -204,6 +268,46 @@ func (d *DB) RenameConversationIfTitle(id int64, title, initial string) error {
 	_, err := d.Exec(`UPDATE conversations SET title=$2
 WHERE id=$1 AND title IN ('', '新对话', $3)`, id, title, initial)
 	return err
+}
+
+// SetConversationSandbox records which sandbox container this conversation's
+// commands actually run in. scope is "task" or "session".
+func (d *DB) SetConversationSandbox(id int64, scope, ownerID string) error {
+	_, err := d.Exec(`UPDATE conversations SET sandbox_scope=$2, sandbox_owner_id=$3 WHERE id=$1`, id, scope, ownerID)
+	return err
+}
+
+// ReportTaskSandboxFallbacks maps a conversation to the single task that owns
+// every finding whose report was written in that conversation. Conversations
+// with no such finding, a null task, or more than one task are omitted.
+func (d *DB) ReportTaskSandboxFallbacks(convIDs []int64) (map[int64]int64, error) {
+	out := map[int64]int64{}
+	if len(convIDs) == 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`
+SELECT report_conversation_id,
+       COUNT(DISTINCT task_id) FILTER (WHERE task_id IS NOT NULL),
+       COUNT(*) FILTER (WHERE task_id IS NULL),
+       MIN(task_id) FILTER (WHERE task_id IS NOT NULL)
+FROM findings
+WHERE report_conversation_id = ANY($1::bigint[])
+GROUP BY report_conversation_id`, convIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var convID, distinctTasks, nullTasks int64
+		var taskID sql.NullInt64
+		if err := rows.Scan(&convID, &distinctTasks, &nullTasks, &taskID); err != nil {
+			return nil, err
+		}
+		if distinctTasks == 1 && nullTasks == 0 && taskID.Valid && taskID.Int64 > 0 {
+			out[convID] = taskID.Int64
+		}
+	}
+	return out, rows.Err()
 }
 
 // TouchConversation bumps updated_at so the thread floats to the top of the list.

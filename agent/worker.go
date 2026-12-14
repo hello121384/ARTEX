@@ -13,6 +13,9 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -158,14 +161,14 @@ func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, w
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
 }
 
-// defaultToolsExcept returns actool.DefaultTools() minus the named tools (by
+// defaultToolsExcept returns guardedDefaultTools() minus the named tools (by
 // CoreTool.Name()). Used to trim SDK default tools an agent shouldn't have.
 func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	drop := make(map[string]bool, len(exclude))
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := actool.DefaultTools()
+	all := guardedDefaultTools()
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if !drop[t.Name()] {
@@ -285,6 +288,14 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 	return dir
 }
 
+// ensureTmpDir builds and creates a per-task or per-session private temporary
+// directory (<root>/.tmp) so local-mode tools never share the host /tmp.
+func ensureTmpDir(root string) string {
+	dir := filepath.Join(root, ".tmp")
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
@@ -383,21 +394,32 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
-	tools, def, cleanup := AugmentTools(ctx, "worker", base)
-	defer cleanup()
-
-	// 意图是 worker 的【唯一职责、贯穿整个 run 的不变量】→ 连同启动指令、意图锚定的目标资产
-	// 原始数据一起放进 system prompt：system 每次 run 都重新拼一遍、绝不会被 compaction 压掉，
-	// 长 run 里意图永远在场，续跑时也不依赖 transcript 历史是否留住那条首消息。代价是 system
-	// 混入 per-intent 易变数据、失去跨意图缓存复用；这是刻意的取舍（意图丢失比省 token 严重得多）。
-	// 与 planner「态势块放 user turn」分叉是有意的：planner 本身是产意图的那个、没有单一 mandate，
-	// worker 有。仅【全局态势 overview】留在启动 user 消息里——它可降级、容忍 stale，压掉无碍。
 	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
+	taskRoot := ensureRunDir(w.workDir, taskID, 0)
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	displayRunDir := runDir
+	tmpDir := ""
+	sbMgr := sandbox.Default()
+	sandboxActive := sbMgr != nil && sbMgr.Enabled()
+	if sandboxActive {
+		sbTarget := sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: strconv.FormatInt(taskID, 10)}
+		sbMgr.Acquire(sbTarget)
+		defer sbMgr.Release(sbTarget)
+		ctx = sandbox.WithTarget(ctx, sbTarget)
+		hostRoot := sbMgr.Config().LocalRootFor(sbTarget)
+		base = wrapSandboxFileTools(base, hostRoot, fmt.Sprintf("i%d", intent.ID))
+		displayRunDir = sandbox.HostToContainerPath(hostRoot, runDir)
+	} else {
+		tmpDir = ensureTmpDir(taskRoot)
+		base = wrapLocalFileTools(base, taskRoot, fmt.Sprintf("i%d", intent.ID))
+	}
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, WorkDir: runDir, TmpDir: tmpDir})
+	tools, def, cleanup := AugmentTools(ctx, "worker", base)
+	defer cleanup()
+
 	overview := ""
 	if w.compactContext() {
 		// Query relevant historical nodes first; do not materialize and then cut
@@ -419,11 +441,35 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.proxyAddrFn != nil {
 		proxyAddr = w.proxyAddrFn()
 	}
-	sysBody := workerSystem(proxyAddr, w.proxyCACert, w.workDir, runDir)
+	sysProxyAddr, sysCACert, sysDataDir := proxyAddr, w.proxyCACert, w.workDir
+	srcID := traffic.SourceIdentity{
+		Scope:    "task",
+		OwnerID:  strconv.FormatInt(taskID, 10),
+		IntentID: intent.ID,
+	}
+	webFetchProxy := proxyAddr
+	if w.proxyCACert != "" && proxyAddr != "" {
+		webFetchProxy = traffic.FormatProxyContextURL(proxyAddr, srcID)
+	}
+	bashEnv := proxyEnv(webFetchProxy, w.proxyCACert)
+	if sandboxActive {
+		if proxyAddr != "" && sbMgr.Config().ProxyURL != "" {
+			sysProxyAddr = sbMgr.Config().ProxyURL
+			sysCACert = sandbox.ContainerCACertPath
+		}
+		sysDataDir = sandbox.ContainerWorkDir
+		if proxyAddr != "" && w.proxyCACert != "" && sbMgr.Config().ProxyURL != "" {
+			bashEnv = sbMgr.ProxyEnvWithURL(traffic.FormatProxyContextURL(sbMgr.Config().ProxyURL, srcID))
+		} else {
+			bashEnv = sbMgr.ProxyEnv(proxyAddr != "")
+		}
+	} else if tmpDir != "" {
+		bashEnv = append(bashEnv, toolguard.TempEnvForDir(tmpDir)...)
+	}
+	sysBody := workerSystem(sysProxyAddr, sysCACert, sysDataDir, displayRunDir)
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
-	// 意图块 → 意图锚定资产块 → 启动指令，依次追加到 system 尾部（与 constraintBlock 同一套追加法）。
 	sysBody += renderIntentTask(intent)
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
@@ -463,9 +509,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
 		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
 		EnableWebFetch: true,
-		WebFetchProxy:  proxyAddr,
+		WebFetchProxy:  webFetchProxy,
 		WebFetchCACert: w.proxyCACert,
-		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:    w.webSearch.Enabled && w.webSearch.Backend != "deepseek",
 		WebSearchBackend:   w.webSearch.Backend,
@@ -473,9 +518,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		TavilySearchAPIKey: w.webSearch.TavilyKey,
 		WebSearchProxy:     w.webSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    proxyEnv(proxyAddr, w.proxyCACert),
+		BashEnv:    bashEnv,
 		WorkingDir: runDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
 		// 距 deadline 剩余),让本 run 在任务到点时自然进收尾(见 taskclock.go)。
 		MaxDuration: maxDur,

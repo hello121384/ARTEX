@@ -70,12 +70,15 @@ type TaskDTO struct {
 	CompanyIDs         []int64            `json:"company_ids"`
 	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
 	ShareGlobalAssets  bool               `json:"share_global_assets"`
-	WorkerCount        int                `json:"worker_count"` // 本任务 Worker 数;0=用全局默认
+	WorkerCount        int                `json:"worker_count"`        // 本任务 Worker 数;0=用全局默认
+	WorkerActualCount  int                `json:"worker_actual_count"` // live pool loops, including draining workers
+	WorkerTargetCount  int                `json:"worker_target_count"` // desired worker slots
 
 	NoResultSeconds     int    `json:"no_result_seconds"`
 	NoResultMinFindings int    `json:"no_result_min_findings"`
 	NoResultMinSeverity string `json:"no_result_min_severity"`
 	StopReason          string `json:"stop_reason"`
+	ProxyRoute *TaskProxyRouteDTO `json:"proxy_route,omitempty"`
 }
 
 type ProxyReconnectDTO struct {
@@ -92,6 +95,14 @@ type FindingSeverityDTO struct {
 	High     int `json:"high"`
 	Medium   int `json:"medium"`
 	Low      int `json:"low"`
+}
+
+// TaskProxyRouteDTO summarizes a task container's effective proxy route override.
+type TaskProxyRouteDTO struct {
+	Mode           string `json:"mode"`
+	ProxyPoolID    string `json:"proxy_pool_id,omitempty"`
+	ProxyURL       string `json:"proxy_url,omitempty"`
+	EffectiveProxy string `json:"effective_proxy"`
 }
 
 func applyTaskArchiveBlocker(dto *TaskDTO, blockers map[int64]int64) {
@@ -170,7 +181,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
 		ShareGlobalAssets:  lifecycle.ShareGlobalAssets,
-		WorkerCount:        t.WorkerCount,
+		WorkerCount:        lifecycle.WorkerCount,
 
 		NoResultSeconds:     t.NoResultSeconds,
 		NoResultMinFindings: t.NoResultMinFindings,
@@ -189,28 +200,40 @@ func completedRFC(unix int64) string {
 
 // ---- TrafficExchange (frontend "TrafficExchange") ---- ts as RFC3339.
 type TrafficExchangeDTO struct {
-	ID          string `json:"id"`
-	TS          string `json:"ts"`
-	Host        string `json:"host"`
-	Method      string `json:"method"`
-	URL         string `json:"url"`
-	Status      int    `json:"status"`
-	ContentType string `json:"content_type"`
-	RespLen     int    `json:"resp_len"`
+	ID             string `json:"id"`
+	TS             string `json:"ts"`
+	Host           string `json:"host"`
+	Method         string `json:"method"`
+	URL            string `json:"url"`
+	Status         int    `json:"status"`
+	ContentType    string `json:"content_type"`
+	RespLen        int    `json:"resp_len"`
+	SandboxScope   string `json:"sandbox_scope,omitempty"`
+	SandboxOwnerID string `json:"sandbox_owner_id,omitempty"`
+	ContainerID    string `json:"container_id,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	IntentID       int64  `json:"intent_id,omitempty"`
+	SrcIP          string `json:"src_ip,omitempty"`
 }
 
 func trafficDTOs(ex []traffic.ExchangeMeta) []TrafficExchangeDTO {
 	out := make([]TrafficExchangeDTO, 0, len(ex))
 	for _, e := range ex {
 		out = append(out, TrafficExchangeDTO{
-			ID:          e.ID,
-			TS:          rfc3339(time.Unix(e.TS, 0)),
-			Host:        e.Host,
-			Method:      e.Method,
-			URL:         e.URL,
-			Status:      e.Status,
-			ContentType: e.ContentType,
-			RespLen:     e.RespLen,
+			ID:             e.ID,
+			TS:             rfc3339(time.Unix(e.TS, 0)),
+			Host:           e.Host,
+			Method:         e.Method,
+			URL:            e.URL,
+			Status:         e.Status,
+			ContentType:    e.ContentType,
+			RespLen:        e.RespLen,
+			SandboxScope:   e.SandboxScope,
+			SandboxOwnerID: e.SandboxOwnerID,
+			ContainerID:    e.ContainerID,
+			SessionID:      e.SessionID,
+			IntentID:       e.IntentID,
+			SrcIP:          e.SrcIP,
 		})
 	}
 	return out

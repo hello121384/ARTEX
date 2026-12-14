@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/httpidentity"
+	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -161,6 +164,18 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() && (req.Kind == "command" || req.Kind == "script") {
+		ephemeralTarget := sandbox.Target{Scope: sandbox.ScopeEphemeral, OwnerID: fmt.Sprintf("dryrun-%d", time.Now().UnixNano())}
+		ctx = sandbox.WithTarget(ctx, ephemeralTarget)
+		tc.WorkingDir = mgr.Config().LocalRootFor(ephemeralTarget)
+		tc.Env = mgr.ProxyEnv(s.m.traffic != nil)
+		defer func() {
+			rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer rcancel()
+			_ = mgr.Remove(rctx, ephemeralTarget)
+			_ = os.RemoveAll(mgr.Config().LocalRootFor(ephemeralTarget))
+		}()
+	}
 	var res actool.Result
 	switch req.Kind {
 	case "command":
@@ -336,15 +351,14 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 		return actool.Errorf("command 为空"), nil
 	}
 	cmd := renderTemplate(spec.Command, params, shellQuote)
-	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
-	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
-	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
+	// 复用受资源上限保护的 Bash 底层 run：自动继承安全 floor / 内存与超时限制 /
+	// 代理 env / 输出溢出。工具与 Bash 平级、共用底层，不经过 Bash 这个工具让模型调。
+	payload := map[string]any{"command": cmd}
 	if spec.TimeoutMs > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
-		defer cancel()
+		payload["timeout_ms"] = spec.TimeoutMs
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	bashIn, _ := json.Marshal(payload)
+	return toolguard.NewBash().Call(ctx, bashIn, tc)
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------
@@ -355,10 +369,6 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code 为空"), nil
 	}
-	interp := s.pythonInterpreter()
-	if interp == "" {
-		return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
-	}
 	workDir := s.m.dir
 	var sessionEnv []string
 	if tc != nil {
@@ -367,16 +377,33 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 		sessionEnv = tc.Env
 	}
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
+	timeout := toolguard.FromEnv().ResolveTimeout(spec.TimeoutMs)
+	var (
+		body string
+		err  error
+	)
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		body, err = execPythonSandbox(ctx, mgr, key, spec.Code, params, workDir, sessionEnv, timeout)
+	} else {
+		interp := s.pythonInterpreter()
+		if interp == "" {
+			return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
+		}
+		body, err = execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeout)
+	}
 	if err != nil {
-		return actool.Errorf(maskSecrets(err.Error())), nil
+		out := actool.Capture(tc, body)
+		if out != "" {
+			out += "\n\n"
+		}
+		return actool.Errorf(out + maskSecrets(err.Error())), nil
 	}
 	return actool.Text(actool.Capture(tc, body)), nil
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
 // with the params JSON on stdin + scalar params mirrored to TOOL_<NAME> env, and
-// returns combined stdout+stderr (with a timeout/exit note). Standalone + testable.
+// returns combined stdout+stderr and any termination error.
 func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration) (string, error) {
 	toolsDir := filepath.Join(workDir, ".tools")
 	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
@@ -396,22 +423,94 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
+	c := exec.Command(interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // 会话代理 env
-	for k, v := range params {                  // 标量参数镜像成 TOOL_<NAME>
+	extraEnv := toolguard.EnsureTempEnv(workDir, sessionEnv)
+	for k, v := range params { // 标量参数镜像成 TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
-			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
+			extraEnv = append(extraEnv, "TOOL_"+strings.ToUpper(k)+"="+sv)
+		}
+	}
+	c.Env = toolguard.MergeEnv(os.Environ(), extraEnv) // 会话代理 + 任务临时目录 + 参数 env
+	pj, _ := json.Marshal(params)
+	c.Stdin = bytes.NewReader(pj) // 参数 JSON 走 stdin
+	res := toolguard.Run(runCtx, toolguard.FromEnv(), c)
+	body := res.Output
+	if res.OutputTruncated {
+		body += "\n\n[output truncated at capture limit]"
+	}
+	if res.MemoryKilled {
+		return body, errors.New(toolguard.FormatMemoryKilled(res.PeakMemoryBytes, res.MemoryLimitBytes, res.KilledByCgroup))
+	}
+	if res.TimedOut {
+		return body, fmt.Errorf("[command timed out (configured limit %s)]", timeout)
+	}
+	if res.Err != nil {
+		return body, fmt.Errorf("[exit: %w]", res.Err)
+	}
+	return body, nil
+}
+
+func execPythonSandbox(ctx context.Context, mgr *sandbox.Manager, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration) (string, error) {
+	target, ok := sandbox.TargetFrom(ctx)
+	if !ok {
+		target = sandbox.Target{Scope: sandbox.ScopeEphemeral, OwnerID: fmt.Sprintf("script-%d", time.Now().UnixNano())}
+		defer func() {
+			rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = mgr.Remove(rctx, target)
+			_ = os.RemoveAll(mgr.Config().LocalRootFor(target))
+		}()
+	}
+	hostRoot := mgr.Config().LocalRootFor(target)
+	if _, within := sandbox.CheckPathWithinRoot(hostRoot, workDir); !within {
+		workDir = hostRoot
+	}
+	toolsDir := filepath.Join(workDir, ".tools")
+	if err := os.MkdirAll(toolsDir, 0o777); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(toolsDir, key+"-*.py")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.WriteString(code); err != nil {
+		f.Close()
+		return "", err
+	}
+	f.Close()
+	_ = os.Chmod(tmp, 0o644)
+
+	env := append([]string{}, sessionEnv...)
+	for k, v := range params {
+		if sv, ok := scalarStr(v); ok {
+			env = append(env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
 	}
 	pj, _ := json.Marshal(params)
-	c.Stdin = bytes.NewReader(pj) // 参数 JSON 走 stdin
-	out, err := c.CombinedOutput()
-	body := string(out)
-	if runCtx.Err() == context.DeadlineExceeded {
-		body += "\n... [超时终止] ..."
-	} else if err != nil {
-		body += "\n[exit: " + err.Error() + "]"
+	containerWorkDir := sandbox.HostToContainerPath(hostRoot, workDir)
+	containerScript := sandbox.HostToContainerPath(hostRoot, tmp)
+
+	res := mgr.Exec(ctx, target, sandbox.ExecSpec{
+		Cmd:         []string{"python3", containerScript},
+		WorkDir:     containerWorkDir,
+		Env:         env,
+		Stdin:       pj,
+		Timeout:     timeout,
+		MaxOutput:   toolguard.FromEnv().MaxOutputBytes,
+		KillOnAbort: true,
+	})
+	body := res.Output
+	if res.OutputTruncated {
+		body += "\n\n[output truncated at capture limit]"
+	}
+	if res.TimedOut {
+		return body, fmt.Errorf("[command timed out (configured limit %s)]", timeout)
+	}
+	if res.Err != nil {
+		return body, fmt.Errorf("[exit: %w]", res.Err)
 	}
 	return body, nil
 }

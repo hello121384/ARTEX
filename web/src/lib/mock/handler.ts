@@ -50,6 +50,7 @@ const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
+const mockWorkerDrainUntil = new Map<string, number>();
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
@@ -258,7 +259,33 @@ function mockTaskArchiveBlocker(taskID: string): string | undefined {
   )?.id;
 }
 
+function reconcileMockWorkers(task: Task): void {
+  const target = task.worker_count || D.settings.workers || 3;
+  const previousTarget = task.worker_target_count;
+  task.worker_target_count = target;
+  if (task.status !== "running" && task.status !== "paused") {
+    task.worker_actual_count = 0;
+    mockWorkerDrainUntil.delete(task.id);
+    return;
+  }
+  const actual = task.worker_actual_count ?? target;
+  if (actual <= target) {
+    task.worker_actual_count = target;
+    mockWorkerDrainUntil.delete(task.id);
+  } else {
+    // Demo loops drain independently of in_flight; retain them across polls briefly.
+    if (!mockWorkerDrainUntil.has(task.id) || previousTarget !== target) {
+      mockWorkerDrainUntil.set(task.id, Date.now() + 10_000);
+    }
+    if (Date.now() >= (mockWorkerDrainUntil.get(task.id) ?? 0)) {
+      task.worker_actual_count = target;
+      mockWorkerDrainUntil.delete(task.id);
+    }
+  }
+}
+
 function publicMockTask(task: Task): Task {
+  reconcileMockWorkers(task);
   const item = structuredClone(task);
   item.numeric_id = mockTaskAssetIDs.get(task.id);
   item.share_global_assets = task.share_global_assets ?? false;
@@ -1130,7 +1157,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       : mockTaskFiles(q.get("path") ?? "", seg[3] === "all");
   }
 
-  if (seg[0] === "schedules") return mockSchedules(m, path, b, new Set(mockTaskAssetIDs.values()));
+  if (seg[0] === "schedules") return mockSchedules(m, path, b, new Set(mockTaskAssetIDs.values()), q);
 
   if (seg[0] === "notify") return mockNotifications(m, path, q, b, D.settings);
 
@@ -1324,7 +1351,45 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── tasks ──
   if (path === "/tasks" && m === "GET") {
     sortMockTasks();
-    return { tasks: mockTasks.map(publicMockTask), active: mockActiveTask };
+    const all = mockTasks.map(publicMockTask);
+    const statusCounts: Record<string, number> = {};
+    for (const item of all) statusCounts[item.status] = (statusCounts[item.status] ?? 0) + 1;
+    const keyword = (q.get("q") ?? "").trim().toLowerCase();
+    const statusFilter = q.get("status") ?? "";
+    const categoryFilter = q.get("category") ?? "";
+    const filtered = all.filter((item) => {
+      if (statusFilter && statusFilter !== "all" && item.status !== statusFilter) return false;
+      if (categoryFilter === "uncategorized" && item.category_id != null) return false;
+      if (
+        categoryFilter &&
+        categoryFilter !== "all" &&
+        categoryFilter !== "uncategorized" &&
+        String(item.category_id) !== categoryFilter
+      )
+        return false;
+      if (!keyword) return true;
+      return (
+        (item.name ?? "").toLowerCase().includes(keyword) ||
+        (item.category_name ?? "").toLowerCase().includes(keyword) ||
+        item.description.toLowerCase().includes(keyword) ||
+        item.goal.toLowerCase().includes(keyword) ||
+        item.id.toLowerCase().includes(keyword)
+      );
+    });
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit") || q.get("size")) || 50));
+    const start = (page - 1) * limit;
+    const pageItems = filtered.slice(start, start + limit);
+    return {
+      tasks: pageItems,
+      active: mockActiveTask,
+      total: filtered.length,
+      all_total: all.length,
+      page,
+      page_size: limit,
+      has_more: start + pageItems.length < filtered.length,
+      status_counts: statusCounts,
+    };
   }
   if (path === "/tasks" && m === "POST") {
     let suffix = 1;
@@ -1384,6 +1449,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       company_ids: companyIDs,
       share_global_assets: b.share_global_assets === true,
     };
+    reconcileMockWorkers(created);
     // Validate the attached preview schedule before mutating task state.
     const numericTaskID = nextMockTaskAssetID;
     if (b.schedule && typeof b.schedule === "object") {
@@ -1588,8 +1654,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const namePresent = has("name") && b.name !== null;
     const remarkPresent = has("remark") && b.remark !== null;
     const pinnedPresent = has("pinned") && b.pinned !== null;
-    if (!namePresent && !remarkPresent && !pinnedPresent && !sharingPresent)
-      throw new Error("至少需要提供 name、pinned、remark 或 share_global_assets");
+    const workerCountPresent = has("worker_count") && b.worker_count !== null;
+    const nextWorkerCount = workerCountPresent ? mockWorkerCount(b.worker_count) : task.worker_count;
+    if (!namePresent && !remarkPresent && !pinnedPresent && !sharingPresent && !workerCountPresent)
+      throw new Error("至少需要提供 name、pinned、remark、share_global_assets 或 worker_count");
     let nextName = task.name;
     let nextRemark = task.remark;
     let nextPinned = task.pinned;
@@ -1611,8 +1679,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     task.remark = nextRemark;
     task.pinned = nextPinned;
     task.pinned_at = nextPinnedAt;
+    task.worker_count = nextWorkerCount;
     sortMockTasks();
-    return structuredClone(task);
+    return publicMockTask(task);
   }
   if (seg[0] === "tasks" && seg.length === 2 && m === "DELETE") {
     const id = seg[1];
@@ -2076,7 +2145,28 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     for (const asset of mockAssets) {
       if (asset.company_id) counts.set(asset.company_id, (counts.get(asset.company_id) ?? 0) + 1);
     }
-    return mockCompanies.map((company) => ({ ...structuredClone(company), asset_count: counts.get(company.id) ?? 0 }));
+    const companies = mockCompanies.map((company) => ({
+      ...structuredClone(company),
+      asset_count: counts.get(company.id) ?? 0,
+    }));
+    const paginated = q.has("page") || q.has("limit") || q.has("size") || q.has("offset") || q.has("q");
+    if (!paginated) return companies;
+    const keyword = (q.get("q") ?? "").trim().toLowerCase();
+    const filtered = keyword
+      ? companies.filter((company) => company.name.toLowerCase().includes(keyword))
+      : companies;
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit") || q.get("size")) || 50));
+    const start = (page - 1) * limit;
+    const items = filtered.slice(start, start + limit);
+    return {
+      items,
+      companies: items,
+      total: filtered.length,
+      page,
+      page_size: limit,
+      has_more: start + items.length < filtered.length,
+    };
   }
   if (path === "/companies" && m === "POST") {
     const name = String(b.name ?? "").trim();
@@ -2583,6 +2673,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       next.workers = next.worker_pools.reduce((sum, pool) => sum + Number(pool.workers), 0);
     }
     Object.assign(D.settings, next);
+    for (const task of mockTasks) reconcileMockWorkers(task);
     return next;
   }
   if (path === "/settings/basic-auth" && m === "GET") return { enabled: false, username: "", password_set: false };
@@ -2705,15 +2796,33 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── conversations ──
   if (path === "/conversations" && m === "GET") {
     sortMockConversations();
+    const keyword = (q.get("q") ?? "").trim().toLowerCase();
+    const agentKey = (q.get("agent_key") ?? "").trim();
+    const all = mockConversations
+      .filter(
+        (conversation) =>
+          (!agentKey || conversation.agent_key === agentKey) &&
+          (!keyword ||
+            conversation.title.toLowerCase().includes(keyword) ||
+            conversation.agent_key.toLowerCase().includes(keyword) ||
+            String(conversation.id) === keyword),
+      )
+      .map((conversation) => ({
+        ...conversation,
+        running: mockRetests.some(
+          (item) => item.conversation_id === conversation.id && ["pending", "running"].includes(item.status),
+        ),
+      }));
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit") || q.get("size")) || 50));
+    const start = (page - 1) * limit;
+    const items = structuredClone(all.slice(start, start + limit));
     return {
-      conversations: structuredClone(
-        mockConversations.map((conversation) => ({
-          ...conversation,
-          running: mockRetests.some(
-            (item) => item.conversation_id === conversation.id && ["pending", "running"].includes(item.status),
-          ),
-        })),
-      ),
+      conversations: items,
+      total: all.length,
+      page,
+      page_size: limit,
+      has_more: start + items.length < all.length,
     };
   }
   if (path === "/conversations" && m === "POST") {
@@ -2919,6 +3028,43 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       incomplete_script_action: "model",
     };
   if (path === "/intercept/judge" && m === "PUT") return { ok: true };
+  if (path === "/sandbox/status" && m === "GET") {
+    const runningTasks = mockTasks.filter((t) => t.status === "running");
+    return {
+      mode: "docker",
+      enabled: true,
+      available: true,
+      image: "artex-sandbox:latest",
+      network: "artex-sandbox",
+      runtime: "runc",
+      memory_mb: 2048,
+      cpus: 2,
+      pids_limit: 256,
+      shm_size_mb: 512,
+      auto_stop_on_complete: true,
+      session_idle_minutes: 20,
+      containers: runningTasks.slice(0, 3).map((t, idx) => ({
+        scope: "task",
+        owner_id: String(t.id),
+        owner_title: t.name || t.description,
+        task_running: true,
+        name: `artex-sbx-task-${t.id}`,
+        short_id: `sbx${idx + 1}a9f2`,
+        image: "artex-sandbox:latest",
+        state: "running",
+        active_runs: idx === 0 ? 2 : 1,
+        cpu_percent: idx === 0 ? 18.4 : 6.2,
+        mem_usage_bytes: (idx === 0 ? 412 : 228) * 1024 * 1024,
+        mem_limit_bytes: 2048 * 1024 * 1024,
+        pids_current: idx === 0 ? 24 : 11,
+        work_dir_container: "/workspace",
+        network: "artex-sandbox",
+        runtime: "runc",
+        created_at: t.created_at,
+      })),
+    };
+  }
+
   if (path === "/intercept/judge/usage" && m === "GET")
     return {
       calls: 0,
@@ -2928,6 +3074,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       cache_write_tokens: 0,
       daily: [],
     };
+
+  if (path === "/reports/annual" && m === "GET") {
+    const year = Number(q.get("year") || "2026") || 2026;
+    return buildMockAnnualReport(year);
+  }
+  if (path === "/reports/annual/seen" && m === "POST") {
+    const year = Number(b.year || 2026) || 2026;
+    mockAnnualSeenYears.add(year);
+    return { ok: true, year, seen: true };
+  }
 
   // ── 旁路提问(/btw)：demo 无旁路会话 ──
   // 必须显式命中：路径以 s 结尾会被下面的读兜底判成集合返回 []，items 就成了 undefined。
@@ -2976,4 +3132,164 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     : {};
 }
 
+
+const mockAnnualSeenYears = new Set<number>([2026]);
+
+function buildMockAnnualReport(year: number) {
+  const daily: Array<{ date: string; count: number }> = [];
+  for (let month = 1; month <= 12; month++) {
+    const daysInMonth = new Date(year, month, 0).getDate();
+    for (let day = 1; day <= daysInMonth; day++) {
+      const seed = (month * 37 + day * 13) % 11;
+      if (seed >= 4 || (month === 10 && day <= 19)) {
+        const mm = String(month).padStart(2, "0");
+        const dd = String(day).padStart(2, "0");
+        daily.push({ date: `${year}-${mm}-${dd}`, count: month === 10 ? (seed % 6) + 3 : (seed % 5) + 1 });
+      }
+    }
+  }
+  const monthlyCounts = [6, 9, 11, 8, 12, 7, 10, 14, 15, 21, 9, 6];
+  return {
+    year,
+    generated_at: new Date().toISOString(),
+    window_start: `${year}-01-01T00:00:00+08:00`,
+    window_end: new Date().toISOString(),
+    timezone: "UTC+08:00",
+    has_data: true,
+    seen: mockAnnualSeenYears.has(year),
+    persona_code: "critical_slayer",
+    rank_tier: "elite_class",
+    findings: {
+      total: 128,
+      critical: 9,
+      high: 34,
+      medium: 52,
+      low: 27,
+      info: 6,
+      confirmed: 61,
+      fixed: 48,
+      retests_total: 46,
+      retests_fixed: 38,
+      retests_reproduced: 6,
+      top_vuln_classes: [
+        { name: "SQLi", count: 44 },
+        { name: "Auth Bypass", count: 31 },
+        { name: "SSRF", count: 22 },
+        { name: "IDOR", count: 19 },
+        { name: "XSS", count: 12 },
+      ],
+      first_finding_at: `${year}-01-08`,
+      peak_day: `${year}-10-14`,
+      peak_day_count: 6,
+      peak_month: 10,
+      peak_month_count: 21,
+    },
+    tasks: {
+      total: 214,
+      completed: 196,
+      active_run_seconds: 1248 * 3600,
+      exploration_nodes: 18640,
+      schedules_total: 18,
+      scheduled_tasks: 312,
+      companies_total: 24,
+    },
+    assets: {
+      total: 4892,
+      by_type: [
+        { name: "endpoint", count: 2140 },
+        { name: "subdomain", count: 1380 },
+        { name: "service", count: 842 },
+        { name: "ip", count: 390 },
+        { name: "root_domain", count: 140 },
+      ],
+    },
+    conversations: {
+      total: 642,
+      turns: 5890,
+      main_sessions: 318,
+      side_questions: 184,
+      top_agents: [
+        { name: "worker", count: 312 },
+        { name: "planner", count: 174 },
+        { name: "mainagent", count: 156 },
+      ],
+    },
+    arsenal: {
+      tool_calls_total: 42310,
+      top_tools: [
+        { name: "bash", count: 15840 },
+        { name: "http_request", count: 11290 },
+        { name: "browser", count: 6410 },
+        { name: "read_file", count: 4920 },
+        { name: "search", count: 3850 },
+      ],
+      skill_calls_total: 1920,
+      top_skills: [
+        { name: "web-recon", count: 520 },
+        { name: "auth-audit", count: 430 },
+        { name: "sqli-verify", count: 380 },
+        { name: "api-fuzz", count: 310 },
+        { name: "ssrf-probe", count: 280 },
+      ],
+      llm_calls: 28940,
+      input_tokens: 612_000_000,
+      output_tokens: 184_000_000,
+      cache_read: 974_000_000,
+      cache_write: 70_000_000,
+      total_tokens: 1_840_000_000,
+      cache_hit_rate: 61.4,
+      top_models: [
+        {
+          model: "claude-sonnet-4",
+          calls: 16200,
+          input_tokens: 340_000_000,
+          output_tokens: 102_000_000,
+          cache_read: 580_000_000,
+          cache_write: 42_000_000,
+          total_tokens: 1_064_000_000,
+        },
+        {
+          model: "gpt-5",
+          calls: 8900,
+          input_tokens: 198_000_000,
+          output_tokens: 58_000_000,
+          cache_read: 290_000_000,
+          cache_write: 20_000_000,
+          total_tokens: 566_000_000,
+        },
+      ],
+    },
+    traffic: {
+      available: true,
+      http_exchanges: 1_120_400,
+      net_flows: 248_600,
+      dns_queries: 112_900,
+      total_records: 1_481_900,
+    },
+    rhythm: {
+      active_days: daily.length,
+      longest_streak: 19,
+      streak_start: `${year}-10-01`,
+      streak_end: `${year}-10-19`,
+      best_month: 10,
+      best_month_activity: 142,
+      best_weekday: 4,
+      best_weekday_count: 218,
+      peak_hour: 22,
+      first_activity_date: daily[0]?.date ?? `${year}-01-03`,
+      monthly: monthlyCounts.map((f, idx) => ({
+        month: idx + 1,
+        findings: f,
+        tasks: Math.round(f * 1.6),
+        conversations: Math.round(f * 4.8),
+        total: f + Math.round(f * 1.6) + Math.round(f * 4.8),
+      })),
+      hourly: Array.from({ length: 24 }, (_, hour) => ({
+        hour,
+        count: hour >= 20 || hour <= 1 ? 42 + (hour % 5) * 9 : 14 + (hour % 7) * 5,
+      })),
+      daily_heatmap: daily,
+    },
+  };
+}
 export { mockTaskFileURL } from "./task-files";

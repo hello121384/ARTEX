@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/sandbox"
+	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -387,8 +391,29 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), guardedDefaultTools()...)
+	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
+	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	displayWorkDir := taskDir
+	displayDataDir := p.workDir
+	tmpDir := ""
+	sbMgr := sandbox.Default()
+	sandboxActive := sbMgr != nil && sbMgr.Enabled() && taskID > 0
+	if sandboxActive {
+		sbTarget := sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: strconv.FormatInt(taskID, 10)}
+		sbMgr.Acquire(sbTarget)
+		defer sbMgr.Release(sbTarget)
+		ctx = sandbox.WithTarget(ctx, sbTarget)
+		hostRoot := sbMgr.Config().LocalRootFor(sbTarget)
+		base = wrapSandboxFileTools(base, hostRoot, "")
+		displayWorkDir = sandbox.ContainerWorkDir
+		displayDataDir = sandbox.ContainerWorkDir
+	} else {
+		tmpDir = ensureTmpDir(taskDir)
+		base = wrapLocalFileTools(base, taskDir, "")
+	}
+	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: taskDir, TmpDir: tmpDir})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
@@ -402,10 +427,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
 	}
-	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
-	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	sysBody := plannerSystem(goal, displayDataDir, displayWorkDir)
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
@@ -421,6 +443,24 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if p.proxyAddrFn != nil {
 		proxyAddr = p.proxyAddrFn()
 	}
+	srcID := traffic.SourceIdentity{
+		Scope:   "task",
+		OwnerID: strconv.FormatInt(taskID, 10),
+	}
+	webFetchProxy := proxyAddr
+	if p.proxyCACert != "" && proxyAddr != "" && taskID > 0 {
+		webFetchProxy = traffic.FormatProxyContextURL(proxyAddr, srcID)
+	}
+	bashEnv := proxyEnv(webFetchProxy, p.proxyCACert)
+	if sandboxActive {
+		if proxyAddr != "" && p.proxyCACert != "" && sbMgr.Config().ProxyURL != "" {
+			bashEnv = sbMgr.ProxyEnvWithURL(traffic.FormatProxyContextURL(sbMgr.Config().ProxyURL, srcID))
+		} else {
+			bashEnv = sbMgr.ProxyEnv(proxyAddr != "")
+		}
+	} else if tmpDir != "" {
+		bashEnv = append(bashEnv, toolguard.TempEnvForDir(tmpDir)...)
+	}
 	opts := agentcore.Options{
 		Provider:        p.prov,
 		SystemPrompt:    system,
@@ -430,18 +470,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   proxyAddr,
+		WebFetchProxy:   webFetchProxy,
 		WebFetchCACert:  p.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
-		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
+		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
 		EnableWebSearch:    p.webSearch.Enabled && p.webSearch.Backend != "deepseek",
 		WebSearchBackend:   p.webSearch.Backend,
 		BraveSearchAPIKey:  p.webSearch.BraveKey,
 		TavilySearchAPIKey: p.webSearch.TavilyKey,
 		WebSearchProxy:     p.webSearch.Proxy,
-		BashEnv:            proxyEnv(proxyAddr, p.proxyCACert), // Bash 子命令默认走代理+信任 CA
-		WorkingDir:         taskDir,                            // 本任务工作目录 <workDir>/tasks/<taskID>
-		ToolOutputDir:      cmdOutDir(taskDir),
+		BashEnv:            bashEnv, // Bash 子命令默认走代理+信任 CA+任务隔离临时目录
+		WorkingDir:         taskDir,                                // 本任务工作目录 <workDir>/tasks/<taskID>
 		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:        maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
 		Compaction:         compactionConfig(p.compactionWindow()),

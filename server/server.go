@@ -24,6 +24,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/intercept/jev"
+	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
@@ -143,8 +144,11 @@ type Server struct {
 	proxyPoolTickMu   sync.Mutex
 	// proxyProbe is injectable for deterministic reconnect race tests. Production
 	// servers leave it nil and use probeEgress directly.
-	proxyProbe func(context.Context, string, string, []string, time.Duration) egressProbeResult
-	side       *sideQuestionState
+	proxyProbe  func(context.Context, string, string, []string, time.Duration) egressProbeResult
+	proxyRoutes *proxyRouteRuntime
+	side        *sideQuestionState
+	annualMu    sync.Mutex
+	annualCache map[int]annualReportCacheEntry
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -169,6 +173,7 @@ type triggeredRun struct {
 	taskDesc  string // 任务描述(任务级,同任务相同);合并时只渲染一次
 	taskGoal  string // 任务目标(任务级,同任务相同);合并时只渲染一次
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	multiTask bool   // true when mergeAllRuns combined events from multiple distinct tasks
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
@@ -229,7 +234,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			if err != nil || t == "" {
 				return "", false
 			}
-			if key == "reporter" && m.pg.GetBool(settingBrowserScreenshot, false) {
+			if key == "reporter" && m.pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot) {
 				t += `
 
 【报告步骤截图已开启】
@@ -268,7 +273,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
+		wireAgentAugment(m.pg, s.skillDir, m.dir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
@@ -282,9 +287,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
 		go newNotifier(s).Run(s.ctx)
-		// Fill the tool cache for any enabled MCP that has none yet (notably the
-		// seeded browser MCP on first run). Async so it never blocks startup.
-		go s.discoverEmptyMCPsOnStartup()
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.
@@ -304,6 +306,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
 	s.restoreTaskRuntimes()
+	s.initSandbox()
+	if m.pg != nil {
+		// Fill the tool cache for any enabled MCP (notably browser MCP) AFTER
+		// initSandbox so stdio discovery runs inside the sandbox container.
+		go s.discoverEmptyMCPsOnStartup()
+	}
 	s.ensureProxySupervisor()
 	s.proxyPoolWG.Add(1)
 	go func() { defer s.proxyPoolWG.Done(); s.runProxyPoolSupervisor(s.ctx) }()
@@ -323,13 +331,26 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	return s
 }
 
-// Close waits for proxy pool supervision to stop before Manager closes the DB.
+// Close waits for proxy pool supervision to stop and stops running sandboxes before DB close.
 func (s *Server) Close() {
 	if s != nil {
 		s.proxyPoolWG.Wait()
+		if s.proxyRoutes != nil {
+			s.proxyRoutes.mu.Lock()
+			gw := s.proxyRoutes.embeddedGW
+			s.proxyRoutes.embeddedGW = nil
+			s.proxyRoutes.mu.Unlock()
+			if gw != nil {
+				_ = gw.Close()
+			}
+		}
+		if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+			sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			mgr.Shutdown(sctx)
+			cancel()
+		}
 	}
 }
-
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
 func (s *Server) restoreTaskRuntimes() {
@@ -424,7 +445,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		return db.ErrJevProfileJudgeOnly
 	}
 	// cfg.Provider() returns one of the chat format strings
-	// (anthropic / openai / openai-responses), matching the DB CHECK constraint;
+	// (anthropic / openai / openai-responses / gemini), matching the DB CHECK constraint;
 	// Jev is intentionally handled by the dedicated intercept path.
 	format := cfg.Provider()
 	var id int64
@@ -913,6 +934,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // 约束管理:修改约束
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // 约束管理:删除约束
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
+	mux.HandleFunc("POST /api/tasks/{id}/resume", s.resumeTask)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
@@ -991,6 +1013,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.deleteAllTraffic)
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
+	mux.HandleFunc("GET /api/traffic/flows", s.getTrafficFlows)
+	mux.HandleFunc("GET /api/traffic/flows/{id}", s.getTrafficFlowDetail)
+	mux.HandleFunc("DELETE /api/traffic/flows", s.deleteTrafficFlows)
+	mux.HandleFunc("GET /api/traffic/dns", s.getTrafficDNS)
+	mux.HandleFunc("DELETE /api/traffic/dns", s.deleteTrafficDNS)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -1036,8 +1063,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/settings/proxy-pool/{id}", s.deleteProxyPool)
 	mux.HandleFunc("POST /api/settings/proxy-pool/{id}/test", s.testProxyPoolEntry)
 	mux.HandleFunc("POST /api/settings/proxy-pool/test-all", s.testAllProxyPool)
+	mux.HandleFunc("GET /api/proxy/blacklist", s.getEgressBlacklist)
+	mux.HandleFunc("PUT /api/proxy/blacklist/settings", s.updateEgressBlacklistSettings)
+	mux.HandleFunc("POST /api/proxy/blacklist/rules", s.createEgressBlacklistRule)
+	mux.HandleFunc("PUT /api/proxy/blacklist/rules/{id}", s.updateEgressBlacklistRule)
+	mux.HandleFunc("DELETE /api/proxy/blacklist/rules/{id}", s.deleteEgressBlacklistRule)
+	mux.HandleFunc("DELETE /api/proxy/blacklist/events", s.clearEgressBlockEvents)
+	mux.HandleFunc("GET /api/proxy/routes", s.getProxyRoutes)
+	mux.HandleFunc("GET /api/proxy/routes/{scope}/{owner_id}", s.getProxyRoute)
+	mux.HandleFunc("PUT /api/proxy/routes/{scope}/{owner_id}", s.putProxyRoute)
+	mux.HandleFunc("DELETE /api/proxy/routes/{scope}/{owner_id}", s.deleteProxyRoute)
+	mux.HandleFunc("PUT /api/proxy/gateway/settings", s.updateGatewaySettings)
+	mux.HandleFunc("GET /api/internal/gateway/policy", s.getGatewayPolicy)
+	mux.HandleFunc("POST /api/internal/gateway/events", s.postGatewayEvents)
 	mux.HandleFunc("POST /api/settings/proxy-pool/{id}/activate", s.activateProxyPool)
-	mux.HandleFunc("POST /api/tasks/{id}/proxy/test", s.testTaskProxy)
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/chat/mentions", s.searchChatMentions)
 	mux.HandleFunc("POST /api/chat", s.chat)
@@ -1169,6 +1208,24 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // 兜底审批累计 token 用量
 
+	// 沙箱容器隔离状态、配置与启停管理
+	mux.HandleFunc("GET /api/sandbox/status", s.sandboxStatus)
+	mux.HandleFunc("PUT /api/sandbox/settings", s.updateSandboxSettings)
+	mux.HandleFunc("POST /api/sandbox/prune", s.pruneSandboxContainers)
+	mux.HandleFunc("GET /api/sandbox/containers/{scope}/{id}", s.getSandboxContainer)
+	mux.HandleFunc("POST /api/sandbox/containers/{scope}/{id}/start", s.startSandboxContainer)
+	mux.HandleFunc("POST /api/sandbox/containers/{scope}/{id}/stop", s.stopSandboxContainer)
+	mux.HandleFunc("POST /api/sandbox/containers/{scope}/{id}/recreate", s.recreateSandboxContainer)
+	mux.HandleFunc("DELETE /api/sandbox/containers/{scope}/{id}", s.removeSandboxContainer)
+	mux.HandleFunc("GET /api/tasks/{id}/sandbox", s.getTaskSandbox)
+	mux.HandleFunc("POST /api/tasks/{id}/sandbox/start", s.startTaskSandbox)
+	mux.HandleFunc("POST /api/tasks/{id}/sandbox/stop", s.stopTaskSandbox)
+	mux.HandleFunc("POST /api/tasks/{id}/sandbox/recreate", s.recreateTaskSandbox)
+
+	// 年度总结报告（纯聚合计数，无敏感明细）
+	mux.HandleFunc("GET /api/reports/annual", s.getAnnualReport)
+	mux.HandleFunc("POST /api/reports/annual/seen", s.markAnnualReportSeen)
+
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
@@ -1182,9 +1239,8 @@ func (s *Server) Handler() http.Handler {
 	top := http.NewServeMux()
 	top.HandleFunc(mcpEndpointPath, s.serveMCP)
 	top.Handle("/", s.requireBasicAuth(root))
-	return top
+	return s.blockSandboxAdminAccess(top)
 }
-
 // --- handlers ---
 
 // health requires the optional Basic Auth gate but no admin JWT, and exposes no application fingerprints.
@@ -1284,26 +1340,239 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+const (
+	defaultListPageSize = 50
+	maxListPageSize     = 200
+)
+
+func parseListPageParams(q url.Values, defaultLimit, maxLimit int) (page, limit, offset int) {
+	if defaultLimit <= 0 {
+		defaultLimit = defaultListPageSize
+	}
+	if maxLimit <= 0 {
+		maxLimit = maxListPageSize
+	}
+	rawLimit := strings.TrimSpace(q.Get("limit"))
+	if rawLimit == "" {
+		rawLimit = strings.TrimSpace(q.Get("size"))
+	}
+	limit = atoiDefault(rawLimit, defaultLimit)
+	if limit <= 0 {
+		limit = defaultLimit
+	} else if limit > maxLimit {
+		limit = maxLimit
+	}
+	if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" && strings.TrimSpace(q.Get("page")) == "" {
+		offset = atoiDefault(rawOff, 0)
+		if offset < 0 {
+			offset = 0
+		}
+		page = (offset / limit) + 1
+		return page, limit, offset
+	}
+	page = atoiDefault(strings.TrimSpace(q.Get("page")), 1)
+	if page < 1 {
+		page = 1
+	}
+	offset = (page - 1) * limit
+	return page, limit, offset
+}
+
+var taskStatusSortRank = map[string]int{
+	"created": 0,
+	"queued":  1,
+	"running": 2,
+	"paused":  3,
+	"done":    4,
+	"failed":  5,
+	"timeout": 6,
+}
+
+func compareTaskIDStrings(a, b string) int {
+	ai, aErr := strconv.ParseInt(a, 10, 64)
+	bi, bErr := strconv.ParseInt(b, 10, 64)
+	if aErr == nil && bErr == nil {
+		if ai < bi {
+			return -1
+		}
+		if ai > bi {
+			return 1
+		}
+		return 0
+	}
+	return strings.Compare(a, b)
+}
+
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	page, limit, offset := parseListPageParams(q, defaultListPageSize, maxListPageSize)
+	query := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	statusFilter := strings.TrimSpace(q.Get("status"))
+	if statusFilter == "all" {
+		statusFilter = ""
+	}
+	categoryFilter := strings.TrimSpace(q.Get("category"))
+	if categoryFilter == "all" {
+		categoryFilter = ""
+	}
+	sortField := strings.TrimSpace(q.Get("sort"))
+	if sortField == "" {
+		sortField = "id"
+	}
+	sortDir := strings.ToLower(strings.TrimSpace(q.Get("direction")))
+	if sortDir == "" {
+		sortDir = strings.ToLower(strings.TrimSpace(q.Get("order")))
+	}
+	if sortDir != "asc" {
+		sortDir = "desc"
+	}
+
 	active := ""
 	if t := s.m.ActiveTask(); t != nil {
 		active = t.ID
 	}
 	list := s.m.List()
-	metrics, _ := s.m.PG().TaskListMetricsAll()
-	distinct, _ := s.m.pg.DistinctFindingStatsByTask()
-	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
-	dtos := make([]TaskDTO, 0, len(list))
+	allTotal := len(list)
+	statusCounts := make(map[string]int, 7)
+	nowUnix := time.Now().Unix()
+
+	type taskEntry struct {
+		task      *Task
+		lifecycle taskLifecycleState
+		status    string
+		duration  int64
+		liveAct   int64
+	}
+	filtered := make([]taskEntry, 0, len(list))
 	for _, t := range list {
-		dto := taskDTO(t, s.resolvedTaskStatus(t))
+		lc := t.lifecycleSnapshot()
+		st := s.resolvedTaskStatusFromSnapshot(t, lc)
+		statusCounts[st]++
+
+		if statusFilter != "" && st != statusFilter {
+			continue
+		}
+		if categoryFilter == "uncategorized" {
+			if lc.CategoryID != nil {
+				continue
+			}
+		} else if categoryFilter != "" {
+			if lc.CategoryID == nil || strconv.FormatInt(*lc.CategoryID, 10) != categoryFilter {
+				continue
+			}
+		}
+		if query != "" {
+			if !strings.Contains(strings.ToLower(lc.Name), query) &&
+				!strings.Contains(strings.ToLower(lc.CategoryName), query) &&
+				!strings.Contains(strings.ToLower(t.Description), query) &&
+				!strings.Contains(strings.ToLower(t.Goal), query) &&
+				!strings.Contains(strings.ToLower(t.ID), query) {
+				continue
+			}
+		}
+		dur := taskRunSeconds(lc.ActiveRunSeconds, lc.RunSegmentStartedAt, nowUnix, st, lc.Paused, lc.Queued)
+		liveAct := s.engine.LastActivity(t.ID)
+		filtered = append(filtered, taskEntry{
+			task:      t,
+			lifecycle: lc,
+			status:    st,
+			duration:  dur,
+			liveAct:   liveAct,
+		})
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		a, b := filtered[i], filtered[j]
+		if sortField != "activity" {
+			aPinned, bPinned := a.lifecycle.PinnedAt > 0, b.lifecycle.PinnedAt > 0
+			if aPinned != bPinned {
+				return aPinned
+			}
+			if aPinned && a.lifecycle.PinnedAt != b.lifecycle.PinnedAt {
+				return a.lifecycle.PinnedAt > b.lifecycle.PinnedAt
+			}
+		}
+		var cmp int
+		switch sortField {
+		case "created":
+			if a.task.CreatedAt < b.task.CreatedAt {
+				cmp = -1
+			} else if a.task.CreatedAt > b.task.CreatedAt {
+				cmp = 1
+			}
+		case "duration":
+			if a.duration < b.duration {
+				cmp = -1
+			} else if a.duration > b.duration {
+				cmp = 1
+			}
+		case "status":
+			cmp = taskStatusSortRank[a.status] - taskStatusSortRank[b.status]
+		case "activity":
+			aa := a.liveAct
+			if aa == 0 {
+				aa = a.task.CreatedAt
+			}
+			bb := b.liveAct
+			if bb == 0 {
+				bb = b.task.CreatedAt
+			}
+			if aa < bb {
+				cmp = -1
+			} else if aa > bb {
+				cmp = 1
+			}
+		default:
+			cmp = compareTaskIDStrings(a.task.ID, b.task.ID)
+		}
+		if cmp != 0 {
+			if sortDir == "asc" {
+				return cmp < 0
+			}
+			return cmp > 0
+		}
+		return compareTaskIDStrings(a.task.ID, b.task.ID) > 0
+	})
+
+	total := len(filtered)
+	start := offset
+	if start > total {
+		start = total
+	}
+	end := start + limit
+	if end > total {
+		end = total
+	}
+	pageItems := filtered[start:end]
+
+	expIDs := make([]int64, 0, len(pageItems))
+	taskIDs := make([]int64, 0, len(pageItems))
+	for _, item := range pageItems {
+		if item.task.ExpID > 0 {
+			expIDs = append(expIDs, item.task.ExpID)
+		}
+		if tid, err := strconv.ParseInt(item.task.ID, 10, 64); err == nil && tid > 0 {
+			taskIDs = append(taskIDs, tid)
+		}
+	}
+
+	metrics, _ := s.m.PG().TaskListMetricsFor(expIDs)
+	distinct, _ := s.m.pg.DistinctFindingStatsByTasks(taskIDs)
+	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	dtos := make([]TaskDTO, 0, len(pageItems))
+	for _, item := range pageItems {
+		t := item.task
+		dto := taskDTO(t, item.status)
+		dto.WorkerActualCount, dto.WorkerTargetCount = s.engine.WorkerCounts(t)
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
+		s.applyTaskProxyDTO(&dto)
 		metric := metrics[t.ExpID]
 		dto.Tokens = tokenTotalDTO(metric.Tokens)
 		// prefer the live in-memory heartbeat (fresher) and fall back to the
 		// persisted max activity time (survives restarts) for activity display.
 		dto.LastActivity = metric.LastActivity
-		if live := s.engine.LastActivity(t.ID); live > dto.LastActivity {
-			dto.LastActivity = live
+		if item.liveAct > dto.LastActivity {
+			dto.LastActivity = item.liveAct
 		}
 		dto.GoalsTotal = metric.Goals.Total
 		dto.GoalsMet = metric.Goals.Met
@@ -1317,7 +1586,16 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		}
 		dtos = append(dtos, dto)
 	}
-	writeJSON(w, 200, map[string]any{"tasks": dtos, "active": active})
+	writeJSON(w, 200, map[string]any{
+		"tasks":         dtos,
+		"active":        active,
+		"total":         total,
+		"all_total":     allTotal,
+		"page":          page,
+		"page_size":     limit,
+		"has_more":      end < total,
+		"status_counts": statusCounts,
+	})
 }
 
 func (s *Server) resolvedTaskStatus(t *Task) string {
@@ -1386,6 +1664,22 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := s.applyTaskControl(t, req.Action)
+	if err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, result)
+}
+
+// resumeTask resumes a paused task or reopens a terminal task (done/failed/timeout)
+// in place when it still has open goals or open intents.
+func (s *Server) resumeTask(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.lookupTask(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	result, err := s.resumeOrReopenTask(t, agent.AbortPausedByUser)
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -1760,6 +2054,7 @@ type createTaskReq struct {
 	WorkerCount          int              `json:"worker_count,omitempty"`     // 本任务 Worker 数;0/省略=用全局默认;上限50
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
 	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	ProxyRoute *ProxyRouteInput `json:"proxy_route,omitempty"` // 任务容器出口代理配置(inherit/direct/pool/proxy)
 }
 
 // taskCreateError is a rejected task creation: an HTTP-style status plus a
@@ -1767,6 +2062,8 @@ type createTaskReq struct {
 type taskCreateError struct {
 	Status int
 	Msg    string
+	Code   string
+	Params map[string]any
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -1777,10 +2074,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	t, cerr := s.createTaskFromRequest(req)
 	if cerr != nil {
-		writeErr(w, cerr.Status, cerr.Msg)
+		if cerr.Code != "" {
+			writeProductError(w, cerr.Status, cerr.Code, cerr.Msg, cerr.Params)
+		} else {
+			writeErr(w, cerr.Status, cerr.Msg)
+		}
 		return
 	}
-	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
+	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	s.applyTaskProxyDTO(&dto)
+	writeJSON(w, 201, dto)
 }
 
 // createTaskFromRequest validates a creation request, stores the task and
@@ -1794,57 +2097,92 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
 	}
 	if err := s.validateTaskProfileIDs(req.LLMProfileIDs); err != nil {
-		return nil, &taskCreateError{400, err.Error()}
+		return nil, &taskCreateError{Status: 400, Msg: err.Error()}
 	}
 	if err := db.NormalizeNoResultOptions(&db.TaskCreateOptions{NoResultSeconds: req.NoResultSeconds, NoResultMinFindings: req.NoResultMinFindings, NoResultMinSeverity: req.NoResultMinSeverity}); err != nil {
-		return nil, &taskCreateError{400, err.Error()}
+		return nil, &taskCreateError{Status: 400, Msg: err.Error()}
 	}
 	if req.TimeoutSeconds < 0 {
 		req.TimeoutSeconds = 0
 	}
 	if len(req.SourceTaskIDs) > db.MaxTaskSourceCount {
-		return nil, &taskCreateError{400, fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount)}
+		return nil, &taskCreateError{Status: 400, Msg: fmt.Sprintf("关联任务最多选择 %d 个", db.MaxTaskSourceCount)}
 	}
 	sourceIDs := make([]int64, 0, len(req.SourceTaskIDs))
 	seenSources := map[int64]bool{}
 	for _, raw := range req.SourceTaskIDs {
 		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil || id <= 0 || seenSources[id] {
-			return nil, &taskCreateError{400, "关联任务 id 无效或重复"}
+			return nil, &taskCreateError{Status: 400, Msg: "关联任务 id 无效或重复"}
 		}
 		if _, ok := s.m.Task(strconv.FormatInt(id, 10)); !ok {
-			return nil, &taskCreateError{400, fmt.Sprintf("关联任务 #%d 不存在", id)}
+			return nil, &taskCreateError{Status: 400, Msg: fmt.Sprintf("关联任务 #%d 不存在", id)}
 		}
 		seenSources[id] = true
 		sourceIDs = append(sourceIDs, id)
 	}
 	companyIDs, err := db.NormalizeTaskCompanyIDs(req.CompanyIDs)
 	if err != nil {
-		return nil, &taskCreateError{400, fmt.Sprintf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount)}
+		return nil, &taskCreateError{Status: 400, Msg: fmt.Sprintf("关联企业无效：最多选择 %d 个有效企业", db.MaxTaskCompanyCount)}
 	}
 	req.CompanyIDs = companyIDs
 	interceptRules, err := buildTaskInterceptRules(req.InterceptRules)
 	if err != nil {
-		return nil, &taskCreateError{400, "任务级拦截规则无效：" + err.Error()}
+		return nil, &taskCreateError{Status: 400, Msg: "任务级拦截规则无效：" + err.Error()}
 	}
 	var schedule *db.TaskScheduleInput
 	if req.Schedule != nil {
 		input := s.scheduleInput(*req.Schedule, nil)
 		input.TaskIDs = nil
 		if err := db.ValidateTaskScheduleInput(input); err != nil {
-			return nil, &taskCreateError{400, err.Error()}
+			return nil, &taskCreateError{Status: 400, Msg: err.Error()}
+		}
+		if err := s.validateScheduleProxy(&input, nil); err != nil {
+			if verr, ok := err.(*proxyRouteValidationError); ok {
+				return nil, &taskCreateError{Status: 400, Msg: verr.msg, Code: verr.code, Params: verr.params}
+			}
+			return nil, &taskCreateError{Status: 400, Msg: err.Error()}
 		}
 		schedule = &input
 	}
+	var validatedProxy *ProxyRouteInput
+	if req.ProxyRoute != nil {
+		norm, err := s.validateAndNormalizeProxyRoute(*req.ProxyRoute, nil)
+		if err != nil {
+			if verr, ok := err.(*proxyRouteValidationError); ok {
+				return nil, &taskCreateError{Status: 400, Msg: verr.msg, Code: verr.code, Params: verr.params}
+			}
+			return nil, &taskCreateError{Status: 400, Msg: "任务代理配置无效：" + err.Error()}
+		}
+		if norm.Mode != "inherit" {
+			validatedProxy = &ProxyRouteInput{
+				Mode:        norm.Mode,
+				ProxyPoolID: norm.ProxyPoolID,
+				ProxyURL:    norm.ProxyURL,
+				Note:        norm.Note,
+			}
+		}
+	} else if schedule != nil && schedule.ProxyMode != "" && schedule.ProxyMode != "inherit" {
+		validatedProxy = &ProxyRouteInput{
+			Mode:        schedule.ProxyMode,
+			ProxyPoolID: schedule.ProxyPoolID,
+			ProxyURL:    schedule.ProxyURL,
+		}
+	}
+	if validatedProxy != nil && schedule != nil && (schedule.ProxyMode == "" || schedule.ProxyMode == "inherit") {
+		schedule.ProxyMode = validatedProxy.Mode
+		schedule.ProxyPoolID = validatedProxy.ProxyPoolID
+		schedule.ProxyURL = validatedProxy.ProxyURL
+	}
 	remark, err := normalizeRemark(req.Remark)
 	if err != nil {
-		return nil, &taskCreateError{400, err.Error()}
+		return nil, &taskCreateError{Status: 400, Msg: err.Error()}
 	}
 	if req.WorkerCount < 0 {
-		return nil, &taskCreateError{400, "Worker 运行数量不能为负数"}
+		return nil, &taskCreateError{Status: 400, Msg: "Worker 运行数量不能为负数"}
 	}
 	if req.WorkerCount > db.MaxTaskWorkerCount {
-		return nil, &taskCreateError{400, fmt.Sprintf("Worker 运行数量最多 %d", db.MaxTaskWorkerCount)}
+		return nil, &taskCreateError{Status: 400, Msg: fmt.Sprintf("Worker 运行数量最多 %d", db.MaxTaskWorkerCount)}
 	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Schedule: schedule,
@@ -1860,12 +2198,24 @@ func (s *Server) createTaskFromRequest(req createTaskReq) (*Task, *taskCreateErr
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
-			return nil, &taskCreateError{400, "任务分类不存在或无效"}
+			return nil, &taskCreateError{Status: 400, Msg: "任务分类不存在或无效"}
 		}
 		if errors.Is(err, db.ErrTaskCompanyIDsInvalid) || errors.Is(err, db.ErrTaskCompanyNotFound) {
-			return nil, &taskCreateError{400, "关联企业不存在或无效"}
+			return nil, &taskCreateError{Status: 400, Msg: "关联企业不存在或无效"}
 		}
-		return nil, &taskCreateError{500, err.Error()}
+		return nil, &taskCreateError{Status: 500, Msg: err.Error()}
+	}
+	if newDesc, newGoal, copied := transferDraftUploadsToTask(s.m.dir, t.ID, req.Description, req.Goal); copied > 0 {
+		req.Description, req.Goal = newDesc, newGoal
+		t.Description, t.Goal = newDesc, newGoal
+		if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil && s.m.pg != nil {
+			_, _ = s.m.pg.Exec(`UPDATE tasks SET description=$2, goal=$3 WHERE id=$1`, id, newDesc, newGoal)
+		}
+	}
+	if validatedProxy != nil {
+		if _, err := s.setContainerProxyRoute("task", t.ID, *validatedProxy); err != nil {
+			log.Printf("[task] 新建任务 #%s 应用代理路由失败: %v", t.ID, err)
+		}
 	}
 	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
 	// 共享的建后流程(seed + 种子意图 + 后台目标分解 + engine.Run),与 spawn_task 复用同一段。
@@ -2079,9 +2429,24 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	dto.WorkerActualCount, dto.WorkerTargetCount = s.engine.WorkerCounts(t)
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
+	s.applyTaskProxyDTO(&dto)
 	writeJSON(w, 200, dto)
+}
+
+func (s *Server) applyTaskProxyDTO(dto *TaskDTO) {
+	if dto == nil || dto.ID == "" {
+		return
+	}
+	item, _ := s.containerProxyRouteView("task", dto.ID)
+	dto.ProxyRoute = &TaskProxyRouteDTO{
+		Mode:           item.Mode,
+		ProxyPoolID:    item.ProxyPoolID,
+		ProxyURL:       item.ProxyURL,
+		EffectiveProxy: item.EffectiveProxy,
+	}
 }
 
 // taskCoverage returns a task's rough asset test coverage (denominator/tested/backlog).
@@ -3665,15 +4030,16 @@ func taskActivityDetail(t *Task, seq int64) (string, error) {
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
-		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
+		writeJSON(w, 200, map[string]any{"enabled": false, "store_error_traffic": s.storeErrorTrafficEnabled(), "exchanges": []any{}})
 		return
 	}
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
 	var taskHosts []string
+	var rawTaskID string
 	taskScoped := false
-	if rawTaskID := strings.TrimSpace(q.Get("task_id")); rawTaskID != "" {
+	if rawTaskID = strings.TrimSpace(q.Get("task_id")); rawTaskID != "" {
 		taskScoped = true
 		taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
 		if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
@@ -3686,25 +4052,25 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if taskScoped && len(taskHosts) == 0 {
-		writeJSON(w, 200, map[string]any{
-			"enabled": s.m.TrafficEnabled(), "proxy": s.m.ProxyAddr(), "count": 0,
-			"total": 0, "page": page, "size": size, "exchanges": []any{},
-		})
-		return
-	}
+	intentID, _ := strconv.ParseInt(strings.TrimSpace(q.Get("intent_id")), 10, 64)
 	pageQuery := traffic.PageQuery{
-		Hosts:   taskHosts,
-		Host:    q.Get("host"),
-		Method:  q.Get("method"),
-		Query:   q.Get("q"),
-		Body:    q.Get("body"),
-		Path:    q.Get("path"),
-		Status:  q.Get("status"),
-		RespMin: int64(atoiDefault(q.Get("resp_min"), -1)),
-		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
-		Sort:    q.Get("sort"),
-		Order:   q.Get("order"),
+		Hosts:          taskHosts,
+		OwnerTaskID:    rawTaskID,
+		SandboxScope:   q.Get("scope"),
+		SandboxOwnerID: q.Get("owner_id"),
+		ContainerID:    q.Get("container_id"),
+		SessionID:      q.Get("session_id"),
+		IntentID:       intentID,
+		Host:           q.Get("host"),
+		Method:         q.Get("method"),
+		Query:          q.Get("q"),
+		Body:           q.Get("body"),
+		Path:           q.Get("path"),
+		Status:         q.Get("status"),
+		RespMin:        int64(atoiDefault(q.Get("resp_min"), -1)),
+		RespMax:        int64(atoiDefault(q.Get("resp_max"), -1)),
+		Sort:           q.Get("sort"),
+		Order:          q.Get("order"),
 	}
 	ex, matched, _ := tr.Page(pageQuery, page, size)
 	count, _ := tr.Count() // global total, for the stat card
@@ -3715,6 +4081,7 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
+		"store_error_traffic": s.storeErrorTrafficEnabled(),
 		"proxy":     s.m.ProxyAddr(),
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
@@ -3733,7 +4100,8 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var hosts []string
-	if rawTaskID := strings.TrimSpace(r.URL.Query().Get("task_id")); rawTaskID != "" {
+	rawTaskID := strings.TrimSpace(r.URL.Query().Get("task_id"))
+	if rawTaskID != "" {
 		taskID, err := strconv.ParseInt(rawTaskID, 10, 64)
 		if err != nil || taskID <= 0 || s.m.ResolveTask(rawTaskID) == nil {
 			writeErr(w, http.StatusNotFound, "task not found")
@@ -3747,10 +4115,8 @@ func (s *Server) getTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	}
 	var result []traffic.HostCount
 	var err error
-	if len(hosts) > 0 {
-		result, err = tr.HostsForScope(hosts)
-	} else if r.URL.Query().Get("task_id") != "" {
-		result = []traffic.HostCount{}
+	if rawTaskID != "" {
+		result, err = tr.HostsForTask(rawTaskID, hosts)
 	} else {
 		result, err = tr.Hosts()
 	}
@@ -3905,11 +4271,11 @@ func (s *Server) settingsPayload() map[string]any {
 	}
 	return map[string]any{
 		"traffic_capture":                      s.m.TrafficEnabled(),
-		"browser_screenshot_enabled":           s.m.pg.GetBool(settingBrowserScreenshot, false),
-		"browser_screenshot_timestamp_enabled": s.m.pg.GetBool(settingScreenshotTimestamp, false),
+		"browser_screenshot_enabled":           s.m.pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot),
+		"browser_screenshot_timestamp_enabled": s.m.pg.GetBool(settingScreenshotTimestamp, defaultScreenshotTimestamp),
 		"opsec_enabled":                        s.m.pg.GetBool(settingOpsecEnabled, false),
-		"agent_traffic_binding":                s.m.pg.GetBool(settingAgentTrafficBinding, false),
-		"task_intelligence_enabled":            s.m.pg.GetBool(db.SettingTaskIntelligence, false),
+		"agent_traffic_binding":                s.m.pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding),
+		"task_intelligence_enabled":            s.m.pg.GetBool(db.SettingTaskIntelligence, db.DefaultTaskIntelligence),
 		db.SettingTaskAutoTitle:                s.m.pg.GetBool(db.SettingTaskAutoTitle, false),
 		db.SettingChatAutoTitle:                s.m.pg.GetBool(db.SettingChatAutoTitle, false),
 		db.SettingCredentialAgent:              s.m.pg.GetBool(db.SettingCredentialAgent, false),
@@ -3943,7 +4309,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"show_egress_ip":                      s.m.pg.GetBool(settingShowEgressIP, false),
 		"egress_probe_url":                    s.m.EgressProbeURL(),
 		"python_interpreter":                  strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                             s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"workers":                             s.m.Workers(),               // 并发工作 agent 数(默认3)；实时更新使用全局默认的任务
 		"worker_pools":                        s.m.WorkerPools(),           // 非空时按池顺序绑定 worker 会话
 		"task_concurrency_enabled":            concOn,                      // 任务并发上限开关(默认关)
 		"task_concurrency_limit":              concLimit,                   // 同时运行任务上限(开启后默认5)
@@ -4038,7 +4404,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ShowEgressIP           *bool         `json:"show_egress_ip"`     // 在顶栏显示直连/全局代理出口 IP；默认关
 		EgressProbeURL         *string       `json:"egress_probe_url"`   // null=不改；空串=默认公共探测服务
 		PythonInterp           *string       `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
-		Workers                *int          `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		Workers                *int          `json:"workers"`            // 并发工作 agent 数(1..50)；实时更新使用全局默认的任务
 		WorkerPools            *[]WorkerPool `json:"worker_pools"`
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
@@ -4142,10 +4508,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// synchronizes workers to its total. An empty list clears pools; when workers
 	// is also present it sets the legacy count for the newly restored legacy mode.
 	if req.WorkerPools != nil {
-		if len(*req.WorkerPools) == 0 && req.Workers != nil && *req.Workers <= 0 {
-			writeErr(w, 400, "workers 必须 >0")
-			return
-		}
 		legacyWorkers := []int(nil)
 		if req.Workers != nil {
 			legacyWorkers = []int{*req.Workers}
@@ -4620,12 +4982,18 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			// 把上传附件的【绝对路径】清单拼进发给 agent 的消息,它据此用 Read/Bash 打开文件。
 			// taskDir = agent 的工作目录(CWD),与 chatUpload 落盘、ensureRunDir 一致。
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
-			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
+			attachDir := taskDir
+			if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+				attachDir = sandbox.ContainerWorkDir
+			}
+			agentMsg := composeAgentMessage(agentMessage, req.Attachments, attachDir)
 			s.engine.BeginLLMCall(t.ID)
 			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
+			if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() && s.resolvedTaskStatus(t) != "running" {
+				mgr.RequestIdleStop(sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: t.ID})
+			}
 			if err != nil && ctx.Err() == nil {
-				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})
 			}
 		}()
 		writeJSON(w, 202, map[string]any{"status": "accepted", "mode": "llm"})

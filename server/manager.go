@@ -21,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/enrich"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -99,6 +100,7 @@ type Task struct {
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
 	ShareGlobalAssets   bool
+	WorkerCount         int
 	Name                string
 	Remark              string
 	PinnedAt            int64
@@ -140,6 +142,7 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
 		ShareGlobalAssets: t.ShareGlobalAssets,
+		WorkerCount:       t.WorkerCount,
 		Name:              t.Name,
 		Remark:            t.Remark,
 		PinnedAt:          t.PinnedAt,
@@ -171,6 +174,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	state := t.lifecycleSnapshotLocked()
 	update(&state)
 	t.ShareGlobalAssets = state.ShareGlobalAssets
+	t.WorkerCount = state.WorkerCount
 	t.Name = state.Name
 	t.Remark = state.Remark
 	t.PinnedAt = state.PinnedAt
@@ -282,13 +286,14 @@ type Manager struct {
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
 	// this outer write lock an older request could commit first and publish last.
-	taskStateMu sync.Mutex
-	controlMu   *sync.Mutex // Server's admission/task-control mutex, when attached.
-	mu          sync.RWMutex
-	tasks       map[string]*Task
-	active      string
-	trafficOn   bool // 流量捕获开关（默认关；settings.traffic_capture）
-	llmRecOn    bool // LLM 录制开关（默认关；settings.llm_record）
+	taskStateMu         sync.Mutex
+	controlMu           *sync.Mutex // Server's admission/task-control mutex, when attached.
+	mu                  sync.RWMutex
+	tasks               map[string]*Task
+	workerConfigChanged func()
+	active              string
+	trafficOn           bool // 流量捕获开关（默认关；settings.traffic_capture）
+	llmRecOn            bool // LLM 录制开关（默认关；settings.llm_record）
 	// 联网搜索开关与来源（默认关；settings.web_search_*）。brave-free 需要 braveKey；tavily 需要 tavilyKey。
 	// webSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关。
 	webSearchOn      bool
@@ -309,6 +314,23 @@ type Manager struct {
 // SetTaskControlMutex lets lifecycle operations that originate in Manager
 // participate in the Server's admission/task-control critical section.
 func (m *Manager) SetTaskControlMutex(mu *sync.Mutex) { m.controlMu = mu }
+
+// SetWorkerConfigChangedCallback installs the engine's live worker reconciler.
+// Successful worker-setting writes invoke it after releasing Manager locks.
+func (m *Manager) SetWorkerConfigChangedCallback(callback func()) {
+	m.mu.Lock()
+	m.workerConfigChanged = callback
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyWorkerConfigChanged() {
+	m.mu.RLock()
+	callback := m.workerConfigChanged
+	m.mu.RUnlock()
+	if callback != nil {
+		callback()
+	}
+}
 
 // Settings keys the UI toggles at runtime.
 const (
@@ -357,6 +379,10 @@ const (
 	// defaultConcurrencyLimit is the simultaneous-running-task cap when the feature
 	// is enabled but no explicit limit was saved.
 	defaultConcurrencyLimit = 5
+	// Default states for core evidence/intelligence toggles when unset in DB.
+	defaultBrowserScreenshot   = true
+	defaultScreenshotTimestamp = true
+	defaultAgentTrafficBinding = true
 )
 
 // WorkerPool binds a number of worker slots to one LLM profile. Profile IDs are
@@ -437,6 +463,9 @@ func ExpandWorkerSlots(pools []WorkerPool, legacy int) ([]WorkerSlot, error) {
 		if legacy <= 0 {
 			legacy = defaultWorkers
 		}
+		if legacy > pgdb.MaxTaskWorkerCount {
+			legacy = pgdb.MaxTaskWorkerCount
+		}
 		slots := make([]WorkerSlot, legacy)
 		for i := range slots {
 			slots[i] = WorkerSlot{Name: fmt.Sprintf("work#%d", i+1)}
@@ -482,8 +511,8 @@ func (m *Manager) SetConcurrency(enabled bool, limit int) error {
 	return m.pg.SetSetting(settingConcurrencyOn, strconv.FormatBool(enabled))
 }
 
-// Workers returns the configured concurrent work-agent count (default 3). Read
-// per-task at engine.Run, so a change applies to tasks started afterwards.
+// Workers returns the configured concurrent work-agent count (default 3),
+// capped at the supported maximum even for settings saved by older versions.
 func (m *Manager) Workers() int {
 	v, ok, err := m.pg.GetSetting(settingWorkers)
 	if err != nil || !ok {
@@ -492,6 +521,9 @@ func (m *Manager) Workers() int {
 	n, err := strconv.Atoi(strings.TrimSpace(v))
 	if err != nil || n <= 0 {
 		return defaultWorkers
+	}
+	if n > pgdb.MaxTaskWorkerCount {
+		return pgdb.MaxTaskWorkerCount
 	}
 	return n
 }
@@ -546,23 +578,31 @@ func (m *Manager) SetWorkerPools(pools []WorkerPool, legacyWorkers ...int) error
 			workerCount += pool.Workers
 		}
 	} else if len(legacyWorkers) > 0 {
-		if legacyWorkers[0] <= 0 {
-			return fmt.Errorf("workers 必须 >0")
+		if legacyWorkers[0] <= 0 || legacyWorkers[0] > pgdb.MaxTaskWorkerCount {
+			return fmt.Errorf("workers 必须在 1 到 %d 之间", pgdb.MaxTaskWorkerCount)
 		}
 		workerCount = legacyWorkers[0]
 	}
-	return m.pg.SetSettingsAtomic(context.Background(), map[string]string{
+	if err := m.pg.SetSettingsAtomic(context.Background(), map[string]string{
 		settingWorkerPools: string(b),
 		settingWorkers:     strconv.Itoa(workerCount),
-	})
+	}); err != nil {
+		return err
+	}
+	m.notifyWorkerConfigChanged()
+	return nil
 }
 
-// SetWorkers persists the concurrent work-agent count. Values <=0 are rejected.
+// SetWorkers persists the concurrent work-agent count and reconciles live tasks.
 func (m *Manager) SetWorkers(n int) error {
-	if n <= 0 {
-		return fmt.Errorf("workers 必须 >0")
+	if n <= 0 || n > pgdb.MaxTaskWorkerCount {
+		return fmt.Errorf("workers 必须在 1 到 %d 之间", pgdb.MaxTaskWorkerCount)
 	}
-	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
+	if err := m.pg.SetSetting(settingWorkers, strconv.Itoa(n)); err != nil {
+		return err
+	}
+	m.notifyWorkerConfigChanged()
+	return nil
 }
 
 // Enrich returns the asset auto-completion engine (may be nil if init failed).
@@ -917,11 +957,12 @@ func (m *Manager) syncBrowserMCPProxy() {
 	proxy := m.ProxyAddr()  // "" when capture off
 	cert := m.ProxyCACert() // "" when capture off
 
-	args := ensureBrowserMCPArgs(stripProxyArgs(decodeStrSlice(srv.Args)), m.pg.GetBool(settingBrowserScreenshot, false))
+	screenshotOn := m.pg.GetBool(settingBrowserScreenshot, defaultBrowserScreenshot)
+	args := ensureBrowserMCPArgs(stripProxyArgs(decodeStrSlice(srv.Args)), screenshotOn)
 	env := decodeStrMap(srv.Env)
-	if m.pg.GetBool(settingBrowserScreenshot, false) {
-		// A persisted screenshot opt-in must survive restart even if an older
-		// database had the seeded MCP disabled.
+	if screenshotOn {
+		// Keep the built-in browser MCP enabled when screenshots are active
+		// (including default-on after upgrade from an older DB where it was seeded disabled).
 		srv.Enabled = true
 	}
 	delete(env, "NODE_EXTRA_CA_CERTS")
@@ -961,6 +1002,12 @@ func ensureBrowserMCPArgs(args []string, screenshotEnabled bool) []string {
 			}
 		}
 		return false
+	}
+	if !has("--browser") {
+		// @playwright/mcp defaults to channel="chrome" (/opt/google/chrome/chrome),
+		// which is absent in slim/arm64 containers. Explicitly select Playwright's
+		// bundled Chromium unless the user configured another browser.
+		out = append(out, "--browser", "chromium")
 	}
 	if !has("--headless") {
 		out = append(out, "--headless")
@@ -1201,8 +1248,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 	}
 }
 
-// UpdateTaskMetadata changes task metadata and asset visibility without interrupting any
-// planner, main-agent, or worker call.
+// UpdateTaskMetadata changes task metadata, asset visibility, and worker policy
+// without interrupting any planner, main-agent, or worker call.
 func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task, error) {
 	m.taskStateMu.Lock()
 	defer m.taskStateMu.Unlock()
@@ -1222,6 +1269,7 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	}
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.ShareGlobalAssets = updated.ShareGlobalAssets
+		state.WorkerCount = updated.WorkerCount
 		state.Name = updated.Name
 		state.Remark = updated.Remark
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
@@ -2031,12 +2079,16 @@ func (m *Manager) SetTaskStatusGuardedReason(id, status, reason string) (won boo
 		})
 	}
 	m.mu.Unlock()
+	if pgdb.IsTerminal(status) {
+		if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+			mgr.RequestIdleStop(sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: id})
+		}
+	}
 	if err := m.syncTaskRuntime(id, n); err != nil {
 		return true, err
 	}
 	return true, nil
 }
-
 // SetTaskStatus persists a task's lifecycle status (e.g. "done") and reflects it
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
@@ -2076,12 +2128,19 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	if mgr := sandbox.Default(); mgr != nil && mgr.Enabled() {
+		target := sandbox.Target{Scope: sandbox.ScopeTask, OwnerID: id}
+		if pgdb.IsTerminal(status) {
+			mgr.RequestIdleStop(target)
+		} else {
+			mgr.ClearIdleStop(target)
+		}
+	}
 	if err := m.syncTaskRuntime(id, n); err != nil {
 		return err
 	}
 	return nil
 }
-
 // DeleteTask removes a task and optionally its related global data. Traffic has
 // no task-id column, so related exchanges are resolved by exact hosts from the
 // task's asset rows. Files are staged before the database operation; traffic is
@@ -2146,6 +2205,13 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	if trafficStage != nil {
 		if err := trafficStage.Commit(); err != nil {
 			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize traffic deletion: %w", err))
+		}
+	}
+	if opts.DeleteTraffic && m.traffic != nil {
+		if deletedNonHTTP, err := m.traffic.DeleteNonHTTPByOwner("task", id); err != nil {
+			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize non-http traffic deletion: %w", err))
+		} else {
+			result.TrafficDeleted += deletedNonHTTP
 		}
 	}
 	if fileStage != nil {

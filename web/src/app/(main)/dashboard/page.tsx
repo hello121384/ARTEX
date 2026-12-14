@@ -28,6 +28,7 @@ import { Progress } from "@/components/ui/progress";
 import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { api } from "@/lib/api";
 import type {
+  ActiveFindingRetest,
   Activity,
   Agent,
   ConvTokenSummary,
@@ -35,6 +36,7 @@ import type {
   InterceptPending,
   LLMProfile,
   MCPServer,
+  SandboxGlobalStatus,
   Settings,
   SkillItem,
   Stats,
@@ -46,6 +48,8 @@ import type {
   UsageStats,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { EnvironmentLifecycleRow } from "./_components/environment-lifecycle-row";
 
 // ── chart constants ───────────────────────────────────────────────────────────
 
@@ -178,6 +182,8 @@ export default function DashboardPage() {
   };
   // data state
   const [tasks, setTasks] = React.useState<Task[]>([]);
+  const [taskTotal, setTaskTotal] = React.useState(0);
+  const [taskStatusCounts, setTaskStatusCounts] = React.useState<Record<string, number> | null>(null);
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
@@ -194,6 +200,8 @@ export default function DashboardPage() {
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
   const [systemMetrics, setSystemMetrics] = React.useState<SystemMetrics | null>(null);
+  const [sandboxStatus, setSandboxStatus] = React.useState<SandboxGlobalStatus | null>(null);
+  const [activeRetests, setActiveRetests] = React.useState<ActiveFindingRetest[]>([]);
 
   React.useEffect(() => {
     let alive = true;
@@ -213,6 +221,49 @@ export default function DashboardPage() {
     };
   }, []);
 
+  React.useEffect(() => {
+    let alive = true;
+    let loading = false;
+    const load = async (progressive: boolean) => {
+      if (loading) return;
+      loading = true;
+      try {
+        const fast = await api.sandboxStatus(!progressive);
+        if (!alive) return;
+        setSandboxStatus(fast);
+        if (
+          progressive &&
+          fast.enabled &&
+          Array.isArray(fast.containers) &&
+          fast.containers.some((c) => c.state === "running")
+        ) {
+          void api
+            .sandboxStatus(true)
+            .then((fresh) => {
+              if (alive) setSandboxStatus(fresh);
+            })
+            .catch(() => {
+              /* ignore transient live stats errors */
+            });
+        }
+      } catch {
+        /* retry on the next interval */
+      } finally {
+        loading = false;
+      }
+    };
+    void load(true);
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void load(false);
+      }
+    }, 10000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
+
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
   React.useEffect(() => {
@@ -223,12 +274,18 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const tr = await api.tasks();
+        const tr = await api.tasksPage({ page: 1, limit: 50, sort: "activity", direction: "desc" });
         if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
+        const nextSignature = JSON.stringify({
+          tasks: tr.tasks,
+          all_total: tr.all_total,
+          status_counts: tr.status_counts ?? null,
+        });
         if (nextSignature !== signature) {
           signature = nextSignature;
           setTasks(tr.tasks);
+          setTaskTotal(tr.all_total);
+          setTaskStatusCounts(tr.status_counts ?? null);
         }
       } catch {
         /* transient errors — next poll retries */
@@ -252,7 +309,7 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
+        const [findings, stats, settings, pending, activity, tokens, conversationTokens, retests] = await Promise.all([
           api.findings(),
           api.stats(),
           api.settings(),
@@ -260,6 +317,7 @@ export default function DashboardPage() {
           api.activity(undefined, { limit: 30 }),
           api.tokenStats(),
           api.conversationTokens(),
+          api.activeFindingRetests().catch(() => [] as ActiveFindingRetest[]),
         ]);
         if (!alive) return;
         setFindings(findings);
@@ -269,6 +327,7 @@ export default function DashboardPage() {
         setActivity(activity.items);
         setTokens(tokens.total ?? null);
         setConvTokens(conversationTokens);
+        setActiveRetests(retests);
       } catch {
         // Preserve stale data and retry on the next interval.
       } finally {
@@ -322,10 +381,11 @@ export default function DashboardPage() {
   // ── derived ───────────────────────────────────────────────────────────────
 
   const tasksByStatus = React.useMemo(() => {
+    if (taskStatusCounts) return taskStatusCounts;
     const m: Record<string, number> = {};
     for (const t of tasks) m[t.status] = (m[t.status] ?? 0) + 1;
     return m;
-  }, [tasks]);
+  }, [tasks, taskStatusCounts]);
 
   const findingsBySev = React.useMemo(() => {
     const m = { critical: 0, high: 0, medium: 0, low: 0 };
@@ -580,7 +640,7 @@ export default function DashboardPage() {
             </div>
             <div className="flex items-baseline gap-1.5">
               <span className="text-2xl font-semibold tabular-nums">{tasksByStatus.running ?? 0}</span>
-              <span className="text-xs text-muted-foreground">/ {tasks.length}</span>
+              <span className="text-xs text-muted-foreground">/ {taskTotal}</span>
             </div>
           </CardHeader>
           <CardContent className="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px]">
@@ -599,7 +659,7 @@ export default function DashboardPage() {
                 {translate("overview.done")} {tasksByStatus.done}
               </span>
             )}
-            {tasks.length === 0 && <span className="text-muted-foreground">{translate("overview.emptyTasks")}</span>}
+            {taskTotal === 0 && <span className="text-muted-foreground">{translate("overview.emptyTasks")}</span>}
           </CardContent>
         </Card>
 
@@ -942,6 +1002,14 @@ export default function DashboardPage() {
         </div>
       </Card>
 
+      {/* ── Row 3: 漏洞、容器与生命周期趋势 ── */}
+      <EnvironmentLifecycleRow
+        sandboxStatus={sandboxStatus}
+        findings={findings}
+        tasks={tasks}
+        activeRetests={activeRetests}
+      />
+
       {/* ── Row 3: 活动流 | 发现 ── */}
       <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
         {/* 活动流 */}
@@ -1070,7 +1138,7 @@ export default function DashboardPage() {
           </div>
           <div className="flex items-center gap-2">
             <span className="text-[10px] text-muted-foreground">
-              {translate("overview.taskCount", { count: tasks.length })}
+              {translate("overview.taskCount", { count: taskTotal })}
             </span>
             <Link
               href="/function/tasks"

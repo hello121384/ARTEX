@@ -64,6 +64,7 @@ import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { SessionSandboxControl } from "./_components/session-sandbox-control";
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
 function fmtBytes(n: number): string {
   if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
@@ -92,7 +93,7 @@ function fmtDuration(ms: number): string {
 // then one more page each time the user scrolls to the top. Kept modest so a long
 // thread stays snappy (only ~a page of rows is in the DOM until you scroll up).
 const HISTORY_PAGE = 200;
-const CONVERSATION_LIST_PAGE = 100;
+const CONVERSATION_LIST_PAGE = 50;
 
 // Which agent groups the user has collapsed in the left rail. Persisted so the
 // rail looks the same after a reload; unknown keys are harmless (a deleted agent
@@ -755,7 +756,9 @@ function ChatView({
     if (files.length === 0) return;
     setUploading(true);
     try {
-      const r = await api.chatUpload("session", `conv-${conv.id}`, files);
+      const uploadScope = conv.sandbox_scope === "task" ? "task" : "session";
+      const uploadOwner = conv.sandbox_owner_id ?? `conv-${conv.id}`;
+      const r = await api.chatUpload(uploadScope, uploadOwner, files);
       setAttachments((prev) => [...prev, ...r.attachments]);
     } catch (e) {
       toast.error(translate("overview.uploadFailedPrefix") + localizedError(e, translate));
@@ -824,6 +827,12 @@ function ChatView({
         )}
         {running && <LiveBadge />}
         <SideQuestionButton side={side} />
+        <SessionSandboxControl
+          conversationId={conv.id}
+          sandboxScope={conv.sandbox_scope}
+          sandboxOwnerId={conv.sandbox_owner_id}
+          running={running}
+        />
         <div className="text-muted-foreground ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs max-sm:w-full max-sm:flex-wrap">
           {tokenTotal.turns > 0 && (
             <span title={translate("overview.roundsHint")} className="tabular-nums">
@@ -1148,6 +1157,8 @@ export default function ChatPage() {
   const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
   const [bulkDeleting, setBulkDeleting] = React.useState(false);
   const [visibleConversationCount, setVisibleConversationCount] = React.useState(CONVERSATION_LIST_PAGE);
+  const [convTotal, setConvTotal] = React.useState(0);
+  const [convHasMore, setConvHasMore] = React.useState(false);
   // Collapsed agent groups. Hydrated from localStorage after mount (not a lazy
   // useState init) so the server and client render the same first pass.
   const [collapsedAgents, setCollapsedAgents] = React.useState<Set<string>>(() => new Set());
@@ -1162,15 +1173,34 @@ export default function ChatPage() {
   const reloadConvs = React.useCallback(async () => {
     const seq = ++conversationListSeq.current;
     try {
-      const items = await api.conversations();
+      const target = Math.max(CONVERSATION_LIST_PAGE, visibleConversationCount);
+      const perPage = Math.min(200, target);
+      const pagesNeeded = Math.ceil(target / perPage);
+      const collected: Conversation[] = [];
+      let total = 0;
+      let hasMore = false;
+      for (let p = 1; p <= pagesNeeded; p++) {
+        const res = await api.conversationsPage({
+          page: p,
+          limit: perPage,
+          agent_key: agentFilter ?? undefined,
+        });
+        if (seq !== conversationListSeq.current) return;
+        collected.push(...res.conversations);
+        total = res.total;
+        hasMore = res.has_more;
+        if (!hasMore) break;
+      }
       if (seq === conversationListSeq.current) {
-        setConvs(items);
+        setConvs(collected);
+        setConvTotal(total);
+        setConvHasMore(hasMore);
         setConvsLoaded(true);
       }
     } catch {
       // Preserve the selected transcript and list on a transient poll failure.
     }
-  }, []);
+  }, [visibleConversationCount, agentFilter]);
   React.useEffect(() => {
     api
       .agents()
@@ -1296,8 +1326,8 @@ export default function ChatPage() {
   }, [convs, chatAgents, agentByKey, agentFilter]);
   const conversationCountLabel =
     agentFilter === null
-      ? translate("overview.totalConversations", { count: convs.length })
-      : translate("overview.filteredConversations", { visible: filteredConversations.length, total: convs.length });
+      ? translate("overview.totalConversations", { count: convTotal })
+      : translate("overview.filteredConversations", { visible: convTotal, total: convTotal });
 
   function changeAgentFilter(key: string | null) {
     setAgentFilter(key);
@@ -1587,7 +1617,7 @@ export default function ChatPage() {
                   </React.Fragment>
                 );
               })}
-              {visibleConversationCount < filteredConversations.length && (
+              {(convHasMore || visibleConversationCount < filteredConversations.length) && (
                 <Button
                   type="button"
                   variant="ghost"

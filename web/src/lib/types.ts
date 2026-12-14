@@ -27,6 +27,8 @@ export interface Task {
   id: string;
   remark?: string;
   worker_count?: number; // 本任务 Worker 数;0/缺省=用全局默认
+  worker_actual_count?: number; // 当前存活的 Worker pool loops，含缩容退出中的 loops
+  worker_target_count?: number; // 当前期望的 Worker slots 数量
   name?: string; // 可选任务名称;空/缺省=未命名,展示时回退到描述
   category_id?: number;
   category_name?: string;
@@ -70,6 +72,14 @@ export interface Task {
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
   share_global_assets?: boolean; // opt-in global asset visibility; default false
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
+  proxy_route?: TaskProxyRoute;
+}
+
+export interface TaskProxyRoute {
+  mode: "inherit" | "direct" | "pool" | "proxy" | string;
+  proxy_pool_id?: string;
+  proxy_url?: string;
+  effective_proxy?: string;
 }
 
 export interface TaskCategory {
@@ -781,6 +791,10 @@ export interface TaskSchedule {
   start_time: string;
   end_time?: string;
   start_immediately: boolean;
+  proxy_mode?: "inherit" | "direct" | "pool" | "proxy" | string;
+  proxy_pool_id?: string;
+  proxy_url?: string;
+  effective_proxy?: string;
   status: "waiting" | "running" | "outside" | "completed" | "error" | "paused";
   last_window_key?: string;
   last_transition_at?: string;
@@ -831,6 +845,9 @@ export interface Conversation {
   llm_profile_id?: number;
   pinned?: boolean;
   pinned_at?: string | null;
+  // Sandbox the conversation's commands actually use. task → that task's container.
+  sandbox_scope?: string;
+  sandbox_owner_id?: string;
   created_at: string;
   updated_at: string;
 }
@@ -971,10 +988,17 @@ export interface TrafficExchange {
   status: number;
   content_type: string;
   resp_len: number;
+  sandbox_scope?: string;
+  sandbox_owner_id?: string;
+  container_id?: string;
+  session_id?: string;
+  intent_id?: number;
+  src_ip?: string;
 }
 
 export interface TrafficResp {
   enabled: boolean;
+  store_error_traffic?: boolean;
   proxy?: string;
   count?: number; // global total (unfiltered)
   total?: number; // rows matching the current filter (for pagination)
@@ -1008,18 +1032,18 @@ export interface PlannerOverviewPreviewData {
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
-  /** 是否向可见 Agent 暴露浏览器 MCP 的截图工具。默认关闭。 */
+  /** 是否向可见 Agent 暴露浏览器 MCP 的截图工具。默认开启。 */
   browser_screenshot_enabled?: boolean;
-  /** 是否在报告截图右上角显示截图保存时间。默认关闭。 */
+  /** 是否在报告截图右上角显示截图保存时间。默认开启。 */
   browser_screenshot_timestamp_enabled?: boolean;
   /** 是否向 Agent 注入统一 OPSEC 准则。默认关闭。 */
   opsec_enabled?: boolean;
   credential_agent_enabled: boolean;
   credential_traffic_binding: boolean;
-  task_intelligence_enabled: boolean; // 默认关闭；关闭不注入情报工具或提示
+  task_intelligence_enabled: boolean; // 默认开启；关闭不注入情报工具或提示
   task_auto_title_enabled: boolean; // Agent 创建任务时自动生成任务名称
   chat_auto_title_enabled: boolean; // 对话首条消息后自动生成会话标题
-  agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
+  agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认开启；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
@@ -1052,7 +1076,7 @@ export interface Settings {
   show_egress_ip?: boolean; // 在顶栏显示直连 / 全局代理出口 IP；默认关闭
   egress_probe_url?: string; // 自定义 IP 探测服务；空=默认公共回显服务
   python_interpreter?: string; // 自定义脚本工具的 python 解释器路径(空=运行时检测)
-  workers?: number; // 并发工作 agent 数(默认3)；对之后启动的任务生效
+  workers?: number; // 并发工作 agent 数(默认3)；热更新跟随全局配置的任务
   worker_pools: WorkerPool[];
   // 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
   task_concurrency_enabled?: boolean; // 默认 false
@@ -1182,7 +1206,7 @@ export interface NotificationDelivery {
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "jev";
+  format: "openai" | "anthropic" | "openai-responses" | "gemini" | "jev";
   base_url?: string;
   proxy?: string;
   model: string;
@@ -1800,6 +1824,10 @@ export interface UpdateCheck {
   /** 运行形态。docker 下换装只作用于容器可写层，重建容器会退回镜像版本。 */
   mode: "docker" | "binary";
   os: string;
+  /** Docker 部署时从 .env 传入的 ARTEX_TAG（可能为空、latest 或固定版本号）。 */
+  deploy_tag?: string;
+  /** Docker 部署时推导出的宿主机部署目录（包含 update.sh 与 docker-compose.yml）。 */
+  deploy_dir?: string;
   arch: string;
   repo: string;
   /** 是否存在可回滚的上一版本（artex.old）。 */
@@ -2027,4 +2055,337 @@ export interface TaskFileListing {
   size: number;
   truncated: boolean;
   missing: boolean;
+}
+
+// ---- Sandbox Container Isolation ----
+export interface SandboxContainerInfo {
+  scope: "task" | "session" | "ephemeral" | string;
+  owner_id: string;
+  owner_title?: string;
+  task_running?: boolean;
+  name: string;
+  container_id?: string;
+  short_id?: string;
+  image: string;
+  state: "running" | "exited" | "created" | "missing" | "local" | "error" | string;
+  status_text?: string;
+  created_at?: string;
+  started_at?: string;
+  active_runs: number;
+  cpu_percent?: number;
+  mem_usage_bytes?: number;
+  mem_limit_bytes?: number;
+  pids_current?: number;
+  work_dir_container: string;
+  network?: string;
+  runtime?: string;
+  error?: string;
+}
+
+export interface SandboxGlobalStatus {
+  mode: "local" | "docker" | string;
+  enabled: boolean;
+  available: boolean;
+  error?: string;
+  docker_proxy_needs_upgrade?: boolean;
+  image: string;
+  network: string;
+  runtime: string;
+  memory_mb: number;
+  cpus: number;
+  pids_limit: number;
+  shm_size_mb: number;
+  auto_stop_on_complete: boolean;
+  session_idle_minutes: number;
+  containers: SandboxContainerInfo[];
+}
+
+export interface SandboxRuntimeOverrides {
+  image?: string;
+  memory_mb?: number;
+  cpus?: number;
+  pids_limit?: number;
+  shm_size_mb?: number;
+  runtime?: string;
+  auto_stop_on_complete?: boolean;
+  session_idle_minutes?: number;
+}
+
+// ---- Proxy Egress Blacklist (#218) ----
+export interface EgressBlacklistRule {
+  id: string;
+  enabled: boolean;
+  kind: "domain" | "suffix" | "ip" | "cidr" | string;
+  pattern: string;
+  port?: number;
+  note?: string;
+  source?: "custom" | "asset_intercept" | string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface EgressBlockEvent {
+  at: string;
+  host: string;
+  port?: string;
+  method?: string;
+  url?: string;
+  src_ip?: string;
+  scope?: string;
+  owner_id?: string;
+  reason: string;
+  rule_kind?: string;
+  rule_id?: string;
+  pattern?: string;
+  source?: "ssrf_guard" | "custom" | "asset_intercept" | string;
+}
+
+export interface EgressBlacklistState {
+  rules: EgressBlacklistRule[];
+  synced_rules: EgressBlacklistRule[];
+  sync_asset_intercept: boolean;
+  events: EgressBlockEvent[];
+}
+
+// ---- Non-HTTP Traffic (TCP/UDP/TLS Flows & DNS Queries, #218 Phase 3/4) ----
+export interface TrafficNetFlow {
+  id: string;
+  ts: number;
+  ended_at?: number;
+  duration_ms: number;
+  protocol: "tcp" | "tls" | "udp" | string;
+  dst_ip: string;
+  dst_port: number;
+  dst_host?: string;
+  sni?: string;
+  action: "allow" | "block" | "error" | "passthrough" | string;
+  block_reason?: string;
+  upstream_proxy?: string;
+  bytes_tx: number;
+  bytes_rx: number;
+  tx_preview_text?: string;
+  tx_preview_hex?: string;
+  tx_binary?: boolean;
+  rx_preview_text?: string;
+  rx_preview_hex?: string;
+  rx_binary?: boolean;
+  sandbox_scope?: string;
+  sandbox_owner_id?: string;
+  container_id?: string;
+  session_id?: string;
+  intent_id?: number;
+  src_ip?: string;
+  src_port?: number;
+  error?: string;
+}
+
+export interface TrafficNetFlowsResp {
+  enabled: boolean;
+  store_error_traffic?: boolean;
+  count: number;
+  total: number;
+  page: number;
+  size: number;
+  flows: TrafficNetFlow[];
+}
+
+export interface TrafficDNSQuery {
+  id: string;
+  ts: number;
+  duration_ms: number;
+  qname: string;
+  qtype: string;
+  rcode: string;
+  answers: string[];
+  action: "allow" | "block" | "error" | string;
+  block_reason?: string;
+  upstream?: string;
+  sandbox_scope?: string;
+  sandbox_owner_id?: string;
+  container_id?: string;
+  session_id?: string;
+  intent_id?: number;
+  src_ip?: string;
+  error?: string;
+}
+
+export interface TrafficDNSResp {
+  enabled: boolean;
+  store_error_traffic?: boolean;
+  count: number;
+  total: number;
+  page: number;
+  size: number;
+  queries: TrafficDNSQuery[];
+}
+
+// ---- Per-Container Proxy Routes & Transparent Gateway (#218 Phase 3/4) ----
+export interface ContainerProxyRoute {
+  scope: "task" | "session" | string;
+  owner_id: string;
+  mode: "inherit" | "direct" | "pool" | "proxy" | string;
+  proxy_pool_id?: string;
+  proxy_url?: string;
+  note?: string;
+  updated_at?: string;
+}
+
+export interface ContainerRouteStatusItem extends ContainerProxyRoute {
+  container_name?: string;
+  container_id?: string;
+  state?: string;
+  ip?: string;
+  effective_proxy: string;
+}
+
+export interface TransparentGatewayStatus {
+  connected: boolean;
+  embedded: boolean;
+  gateway_id?: string;
+  last_seen?: string;
+  udp_policy: "block_on_proxy" | "block" | "direct" | string;
+  dns_upstream?: string;
+  store_error_traffic?: boolean;
+}
+
+export interface ProxyRoutesState {
+  global_proxy: string;
+  routes: ContainerProxyRoute[];
+  containers: ContainerRouteStatusItem[];
+  gateway: TransparentGatewayStatus;
+}
+
+// ---- Annual Wrapped Report (#229, count-only, zero sensitive details) ----
+export interface AnnualNamedCount {
+  name: string;
+  count: number;
+}
+
+export interface AnnualModelUsage {
+  model: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  total_tokens: number;
+}
+
+export interface AnnualMonthStat {
+  month: number;
+  findings: number;
+  tasks: number;
+  conversations: number;
+  total: number;
+}
+
+export interface AnnualHourStat {
+  hour: number;
+  count: number;
+}
+
+export interface AnnualDailyStat {
+  date: string;
+  count: number;
+}
+
+export interface AnnualFindingsStats {
+  total: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  info: number;
+  confirmed: number;
+  fixed: number;
+  retests_total: number;
+  retests_fixed: number;
+  retests_reproduced: number;
+  top_vuln_classes: AnnualNamedCount[];
+  first_finding_at?: string;
+  peak_day?: string;
+  peak_day_count: number;
+  peak_month: number;
+  peak_month_count: number;
+}
+
+export interface AnnualTasksStats {
+  total: number;
+  completed: number;
+  active_run_seconds: number;
+  exploration_nodes: number;
+  schedules_total: number;
+  scheduled_tasks: number;
+  companies_total: number;
+}
+
+export interface AnnualAssetsStats {
+  total: number;
+  by_type: AnnualNamedCount[];
+}
+
+export interface AnnualConversationsStats {
+  total: number;
+  turns: number;
+  main_sessions: number;
+  side_questions: number;
+  top_agents: AnnualNamedCount[];
+}
+
+export interface AnnualArsenalStats {
+  tool_calls_total: number;
+  top_tools: AnnualNamedCount[];
+  skill_calls_total: number;
+  top_skills: AnnualNamedCount[];
+  llm_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  total_tokens: number;
+  cache_hit_rate: number;
+  top_models: AnnualModelUsage[];
+}
+
+export interface AnnualTrafficStats {
+  available: boolean;
+  http_exchanges: number;
+  net_flows: number;
+  dns_queries: number;
+  total_records: number;
+}
+
+export interface AnnualRhythmStats {
+  active_days: number;
+  longest_streak: number;
+  streak_start?: string;
+  streak_end?: string;
+  best_month: number;
+  best_month_activity: number;
+  best_weekday: number;
+  best_weekday_count: number;
+  peak_hour: number;
+  first_activity_date?: string;
+  monthly: AnnualMonthStat[];
+  hourly: AnnualHourStat[];
+  daily_heatmap: AnnualDailyStat[];
+}
+
+export interface AnnualReport {
+  year: number;
+  generated_at: string;
+  window_start: string;
+  window_end: string;
+  timezone: string;
+  has_data: boolean;
+  seen: boolean;
+  persona_code: string;
+  rank_tier: string;
+  findings: AnnualFindingsStats;
+  tasks: AnnualTasksStats;
+  assets: AnnualAssetsStats;
+  conversations: AnnualConversationsStats;
+  arsenal: AnnualArsenalStats;
+  traffic: AnnualTrafficStats;
+  rhythm: AnnualRhythmStats;
 }
